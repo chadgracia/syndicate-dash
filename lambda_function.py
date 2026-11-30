@@ -14348,8 +14348,8 @@ def _my_deal_row_html(deal, company_name, deadline, stats, buyer_count, cef_stat
         f'<td>{created_html}</td>'
         f'<td class="num">{buyer_text}</td>'
         f'<td class="num">{intro_text}{raised_html}</td>'
-        f'<td>{deadline_html}</td>'
-        f'<td>{action_chip_html}</td>'
+        f'<td class="md-deadline">{deadline_html}</td>'
+        f'<td class="md-next">{action_chip_html}</td>'
         f'<td class="actions">{actions_html}</td></tr>'
     )
 
@@ -15170,15 +15170,15 @@ def render_my_deals_page(viewer_name, deals=None, tenant_picker=False, key=None,
             # content, and the badges/chips below wrap (max ~2 lines for
             # their actual text) instead of forcing more.
             return f"""<div class="{card_cls}">
-    <table>
+    <table class="mydeals-table">
       <colgroup>
         <col>
-        <col style="width:20%">
-        <col style="width:9%">
-        <col style="width:8%">
-        <col style="width:8%">
-        <col style="width:11%">
-        <col style="width:20%">
+        <col>
+        <col style="width:84px">
+        <col style="width:88px">
+        <col style="width:70px">
+        <col style="width:118px">
+        <col>
         <col class="col-actions" style="width:{ACTION_COL_PX}px">
       </colgroup>
       <thead>
@@ -15444,7 +15444,6 @@ def render_my_deals_page(viewer_name, deals=None, tenant_picker=False, key=None,
     background: rgba(178,59,59,0.12); color: #b23b3b;
   }}
   .deadline-overdue {{ color: #b23b3b; font-weight: 600; }}
-  .ei-deadline.overdue-input {{ border-color: #b23b3b; }}
   .action-chip {{
     display: inline-block;
     font-size: 11px;
@@ -15464,19 +15463,63 @@ def render_my_deals_page(viewer_name, deals=None, tenant_picker=False, key=None,
   .action-chip.nudge, .action-chip.terms, .action-chip.terms-nudge {{
     background: #FDF0E9; color: #C2410C;
   }}
+  /* The date box fills its own column (it used to be a fixed 150px in a
+     ~110px column, so it ran under the Next Steps chips). The calendar
+     icon is stretched invisibly over the whole box: a click anywhere
+     opens the picker and the icon costs no width. */
   .ei-deadline {{
+    position: relative;
+    display: block;
+    width: 100%;
+    min-width: 0;
     background: var(--bg);
     border: 1px solid var(--line);
     color: var(--ink);
     border-radius: 6px;
-    padding: 5px 8px;
-    font-size: 13px;
-    width: 150px;
+    padding: 5px 7px;
+    font: inherit;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
   }}
+  .ei-deadline::-webkit-calendar-picker-indicator {{
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    margin: 0; padding: 0; opacity: 0; cursor: pointer;
+  }}
+  .ei-deadline:hover {{ border-color: var(--muted); }}
+  .ei-deadline:focus {{ outline: 2px solid rgba(61,90,115,0.35); outline-offset: 1px; }}
+  .ei-deadline.overdue-input {{ border-color: #b23b3b; color: #b23b3b; background: rgba(178,59,59,0.05); }}
   .ei-msg {{ display: inline-block; font-size: 11px; margin-left: 6px; color: var(--muted); }}
   .ei-msg.saving {{ color: var(--muted); }}
   .ei-msg.saved {{ color: var(--qp); }}
   .ei-msg.error {{ color: #b23b3b; }}
+  /* My Deals table: nothing may leave its own cell. Headers wrap onto two
+     lines instead of being cut off, every cell is top-aligned so tall
+     rows read left to right, and long words break rather than overflow. */
+  .mydeals-table thead th {{
+    white-space: normal; line-height: 1.25; vertical-align: bottom;
+    font-size: 11px; padding: 12px 12px 10px;
+  }}
+  .mydeals-table thead th.num {{ padding-left: 6px; padding-right: 6px; }}
+  .mydeals-table tbody td {{ vertical-align: top; padding: 16px 12px; overflow-wrap: anywhere; }}
+  .mydeals-table tbody td.num {{ padding-left: 6px; padding-right: 6px; font-variant-numeric: tabular-nums; }}
+  .mydeals-table thead th:first-child, .mydeals-table tbody td:first-child {{ padding-left: 18px; }}
+  .mydeals-table .mydeals-created {{ white-space: nowrap; font-size: 13px; color: var(--muted); }}
+  .mydeals-table td.md-deadline {{ font-size: 13px; }}
+  .mydeals-table td.md-deadline > span {{ white-space: nowrap; }}
+  .mydeals-table td.md-deadline .ei-msg {{ display: block; margin: 3px 0 0; }}
+  .mydeals-table td.md-deadline .ei-msg:empty {{ display: none; }}
+  .mydeals-table td.actions {{ padding-left: 4px; padding-right: 10px; }}
+  .mydeals-table .visibility-badge {{ border-radius: 10px; }}
+  .mydeals-table .paperwork-note-line {{ margin-top: 6px; line-height: 1.35; }}
+  .mydeals-table .deal-id-sub {{ margin-top: 5px; }}
+  .mydeals-table .next-step {{ margin-bottom: 10px; }}
+  .mydeals-table .next-step:last-child {{ margin-bottom: 0; }}
+  .mydeals-table .next-step-owner {{ font-size: 11px; margin-top: 3px; }}
+  .mydeals-table .action-chip {{ border-radius: 9px; padding: 4px 9px; text-wrap: balance; }}
+  .mydeals-table .cmp-entry-btn {{
+    margin-top: 9px; padding: 5px 10px; border-radius: 8px; font-size: 11px; text-wrap: balance;
+  }}
   .gg-placeholder {{
     max-width: 1000px;
     margin: 96px auto;
