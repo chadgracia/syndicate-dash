@@ -87,6 +87,9 @@ Stages: Inquiry 2109142, Firm 111800, Matched 2381534, LOI 2517909, Transfer Not
 - Admin ?key=ADMIN_KEY&view=approvals (render_approvals_page) + POST ?action=tenant_approval {key, person_id, status}; "Approvals" link + badge in the admin strip.
 - IAM: s3:ListBucket on arn:aws:s3:::gracia-deal-qa (prefix attestations/) + s3:GetObject on arn:aws:s3:::gracia-deal-qa/attestations/*.
 
+## RMS Restricted companies (Dec 27 2026, Chad)
+- A seller keeps their own deal, marked "Restricted · not shown to buyers" (_my_deal_visibility_state "restricted", after "sold", before terms/Hold). No next steps or paperwork nags, no buyer count, never counted live. Company page: RESTRICTED_COMPANY_NOTE and no buyer demand for tenants (admin edit view keeps it). Everyone else never sees it: Demand Board and Compare already drop restricted companies. Source: companies.json flag (_rms_restricted_company_keys, memoized per request).
+
 ## Closed deals are a read-only archive (both rules)
 - Tenants (incl. admin Tenant view): Sell deals at Won/Lost/Obsolete/Trade Broken (resolved stage, _deal_is_closed_archive) and the intros on them (paused rows) show for reference only — no Update/Hold/Cancel, no Re-Open Deal, no "Reopen →" chip, no update-form link, no deadline/valuation/net/fee editors, no intro status writes. Works for closed-list deals (get_deals_list merges both sources).
 - UI: _deal_action_html(admin=False) renders nothing for closed-down; _my_deal_action_chip_html(admin=False) archived -> ""; _reopen_deal_button_html needs the admin key (passed only under edit_mode). Admin view (edit_mode) keeps Reopen + Re-Open Deal.

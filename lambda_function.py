@@ -10385,6 +10385,16 @@ def _deal_terms_missing(deal):
     return missing
 
 
+RESTRICTED_BADGE_HTML = '<span class="visibility-badge terms-incomplete">Restricted · not shown to buyers</span>'
+RESTRICTED_COMPANY_NOTE = ("This company is restricted. Rainmaker Securities does not trade it, so your deal is kept "
+                           "here for your records but is not shown to buyers.")
+
+
+def _deal_is_rms_restricted(deal):
+    """True when this deal's company is marked RMS Restricted in Pipeline."""
+    return (_deal_company_name(deal) or "").strip().lower() in _rms_restricted_company_keys()
+
+
 def _my_deal_visibility_state(deal, cef_state, is_held, is_won=False):
     """Strict state machine, first match wins: (0, turn 26) is_won (the
     row's resolved stage is in WON_STAGE_IDS — the caller derives this
@@ -10404,6 +10414,8 @@ def _my_deal_visibility_state(deal, cef_state, is_held, is_won=False):
     distinct visibility state; only "sold" gets one."""
     if is_won:
         return "sold"
+    if _deal_is_rms_restricted(deal):
+        return "restricted"       # beats terms / Hold / live: the seller sees why it isn't shown
     # cef_state (deal_paperwork_status) is accepted for callers' sake but
     # never consulted: paperwork gates introductions, not visibility.
     if not _deal_terms_complete(deal):
@@ -10420,7 +10432,7 @@ def _my_deal_visibility_badge_html(deal, cef_state, is_held, is_won=False, show_
     Turn 26: "sold" is the Closed section's own green badge; won and
     archived rows (show_paperwork=False) get no paperwork lines."""
     html = _my_deal_visibility_badge_core_html(deal, cef_state, is_held, is_won)
-    if not is_won and show_paperwork and not _deal_is_public(deal):
+    if not is_won and show_paperwork and not _deal_is_public(deal) and not _deal_is_rms_restricted(deal):
         html += _paperwork_lines_html(deal, cef_state)
     return html
 
@@ -10431,6 +10443,8 @@ def _my_deal_visibility_badge_core_html(deal, cef_state, is_held, is_won=False):
         return '<span class="visibility-badge sold">Sold &#10003;</span>'
     if _deal_is_public(deal):
         return PUBLIC_COMPANY_BADGE_HTML
+    if state == "restricted":
+        return RESTRICTED_BADGE_HTML
     if state == "terms_incomplete":
         return '<span class="visibility-badge terms-incomplete">Not live · awaiting deal terms</span>'
     if state == "held":
@@ -14204,6 +14218,8 @@ def _my_deal_row_chip_html(deal, company_name, deadline, stats, paperwork, secti
     is_held = section == "hold"
     is_won = section == "closed"
     visibility_state = _my_deal_visibility_state(deal, paperwork, is_held, is_won=is_won)
+    if visibility_state == "restricted" and not archived:
+        return "—"                # nothing for the seller to do
     paperwork_items = [] if archived else _pending_block_items(deal, paperwork)
     awaiting = (not archived and bool(stats.get("pending_count")) and paperwork is not None
                 and _coerce_paperwork(deal, paperwork)["in_order"])
@@ -14274,7 +14290,7 @@ def _my_deal_row_html(deal, company_name, deadline, stats, buyer_count, cef_stat
         buyer_href = f"{_company_href(company_name, 'mydeals', key, view_as)}#demand"
         buyer_text = f'<a class="mydeals-count-link" href="{buyer_href}">{buyer_count}</a>'
     else:
-        buyer_text = str(buyer_count)
+        buyer_text = "—" if _deal_is_rms_restricted(deal) else str(buyer_count)
     if stats["non_terminal_count"] and company_name:
         intro_href = f"{_company_href(company_name, 'mydeals', key, view_as)}#buyers"
         intro_text = f'<a class="mydeals-count-link" href="{intro_href}">{stats["non_terminal_count"]}</a>'
@@ -14578,6 +14594,8 @@ def _overview_attention_items(rows, key=None, view_as=None, pending_intros=None,
     for r in rows:
         if _deal_is_public(r["deal"]):
             continue  # public company: nothing actionable
+        if _deal_is_rms_restricted(r["deal"]):
+            continue  # restricted company: nothing for the seller to do
         w = waiting.get(str(r["deal"].get("id")))
         if w:
             items.append((r, _next_step_html("waiting", _overview_waiting_html(*w), seller_name)))
@@ -14749,7 +14767,7 @@ def render_overview_page(viewer_name, deals=None, tenant_picker=False, key=None,
             f'<tr><td>{_overview_company_link(r["company_name"], key, view_as)}'
             f'<span class="ov-deal-id">#{_esc(str(r["deal"].get("id")))}</span></td>'
             f'<td>{_my_deal_visibility_badge_html(r["deal"], r["id_status"], r["section"] == "hold")}</td>'
-            f'<td class="num">{r["buyer_count"]}</td><td class="num">{r["stats"]["non_terminal_count"] or "—"}</td>'
+            f'<td class="num">{"—" if _deal_is_rms_restricted(r["deal"]) else r["buyer_count"]}</td><td class="num">{r["stats"]["non_terminal_count"] or "—"}</td>'
             f'<td>{_overview_deadline_html(r, key, view_as, edit_mode=edit_mode)}</td>'
             f'<td class="ov-actions">{_deal_action_html(str(r["deal"].get("id")), r["resolved_stage"], stacked=True, public=_deal_is_public(r["deal"]))}</td></tr>'
             for r in live_rows[:OVERVIEW_LIST_LIMIT])
@@ -14952,7 +14970,8 @@ def _my_deals_model(deals, person_id, anon_key_email):
             "company_name": company_name,
             "deadline": deadline,
             "stats": _company_stats(company_name),
-            "buyer_count": buyer_counts.get((company_name or "").strip().lower(), 0),
+            "buyer_count": (0 if _deal_is_rms_restricted(d)
+                            else buyer_counts.get((company_name or "").strip().lower(), 0)),
             "resolved_stage": resolved_stage,
             "section": section,
             "colleague_name": _colleague_name_for(d),
@@ -14998,7 +15017,7 @@ def _my_deals_model(deals, person_id, anon_key_email):
                 is_overdue = bool(deadline_dt and deadline_dt.date() < datetime.now(timezone.utc).date())
                 deadlines.append(deadline)
 
-            if is_overdue or stats["stalled"]:
+            if (is_overdue or stats["stalled"]) and not _deal_is_rms_restricted(d):
                 attention_count += 1
             intros_live_total += stats["live_intro_count"]
 
@@ -15012,7 +15031,8 @@ def _my_deals_model(deals, person_id, anon_key_email):
             elif state == "terms_incomplete":
                 terms_incomplete_count += 1
             # Paperwork is independent of liveness ("N missing paperwork").
-            if not _deal_is_public(d) and not _coerce_paperwork(d, r["id_status"])["in_order"]:
+            if (state != "restricted" and not _deal_is_public(d)
+                    and not _coerce_paperwork(d, r["id_status"])["in_order"]):
                 not_engaged_count += 1
 
 
@@ -15805,6 +15825,12 @@ def render_company_page(company, viewer_name, tenant, anon_key_email, ref, key=N
     # only True there or under &view_as&edit=1).
     tenant_edit_mode = tenant is not None and not edit_mode
 
+    # RMS Restricted: the seller keeps their own deal and intros, under a notice; buyer
+    # demand is never shown to them. Admin edit view keeps everything, plus the notice.
+    company_restricted = (company or "").strip().lower() in _rms_restricted_company_keys()
+    restricted_html = (f'<div class="gg-placeholder small cd-restricted">{_esc(RESTRICTED_COMPANY_NOTE)}</div>'
+                       if company_restricted else "")
+
     your_deals_html = ""
     matched_buyers_html = ""
     if tenant is not None:
@@ -15887,7 +15913,7 @@ def render_company_page(company, viewer_name, tenant, anon_key_email, ref, key=N
         company_stats_for_tenant = (_company_buy_stats(person_id, company, intro_details, tenant_email=anon_key_email)
                                      if person_id is not None else
                                      {"intro_count": 0, "non_terminal_count": 0, "won_count": 0, "passed_count": 0, "raised": 0})
-        buyer_total = len(get_company_buyer_details(company))
+        buyer_total = "—" if company_restricted and not edit_mode else len(get_company_buyer_details(company))
         raised_text = _fmt_money(company_stats_for_tenant["raised"]) if company_stats_for_tenant["raised"] else "—"
         # Paused (no live firm Sell deal for this company): its pending
         # intros are not coming, so the card shows no "+N pending".
@@ -15908,7 +15934,7 @@ def render_company_page(company, viewer_name, tenant, anon_key_email, ref, key=N
     <h2>Deal Details</h2>
     <div class="cd-details-grid">
       <div class="cd-details-col">
-        {deals_body}
+        {restricted_html}{deals_body}
       </div>
       <div class="cd-stats-col">
         {company_stats_html}
@@ -16177,7 +16203,7 @@ def render_company_page(company, viewer_name, tenant, anon_key_email, ref, key=N
     # that table, so the nav count is 0.
     active_intros_nav_count = company_stats_for_tenant["non_terminal_count"] if tenant is not None else 0
 
-    buyers = get_company_buyer_details(company)
+    buyers = [] if company_restricted and not edit_mode else get_company_buyer_details(company)
     buyers.sort(key=lambda b: b["updated_at"] or "", reverse=True)
     buyers.sort(key=lambda b: TIER_ORDER.get(b["tier"], 3))
     # Introduce controls need an actual tenant to link the buyer to --
@@ -16201,8 +16227,11 @@ def render_company_page(company, viewer_name, tenant, anon_key_email, ref, key=N
         else:
             tiles_html = "".join(_buyer_tile_html(b, anon_key_email) for b in buyers)
         buyer_demand_body = _buyer_demand_key_html(admin=edit_mode) + f'<div class="buyer-grid">{tiles_html}</div>'
+    elif company_restricted:
+        buyer_demand_body = ('<div class="gg-placeholder small">Not available: this company is restricted.</div>')
     else:
         buyer_demand_body = '<div class="gg-placeholder small">No buy interest recorded yet.</div>'
+    interested_nav_count = "" if company_restricted and not edit_mode else f" ({len(buyers)})"
     introduce_script_html = _introduce_buyer_script_html(key) if (edit_mode and buyers) else ""
     # "Add buyer" box, directly below the Demand tiles: admin-only
     # (edit_mode, same gate as the Buyers table's own write controls --
@@ -16736,7 +16765,7 @@ def render_company_page(company, viewer_name, tenant, anon_key_email, ref, key=N
   <a class="cd-back" href="{back_href}">&larr; Back to {_esc(back_label)}</a>
   <h1>{_esc(company)}</h1>
   <p class="cd-subnav">
-    <a href="#deal-details">Deal details</a><span class="sep">·</span><a href="#buyers">Active intros ({active_intros_nav_count})</a><span class="sep">·</span><a href="#demand">Interested buyers ({len(buyers)})</a>
+    <a href="#deal-details">Deal details</a><span class="sep">·</span><a href="#buyers">Active intros ({active_intros_nav_count})</a><span class="sep">·</span><a href="#demand">Interested buyers{interested_nav_count}</a>
   </p>
   {your_deals_html}
   {matched_buyers_html}
@@ -21713,6 +21742,7 @@ def _research_next_step(natural, entity, unknown):
     return "PitchBook + LinkedIn"
 
 
+@_request_memo("rms_restricted_keys", lambda: ())
 def _rms_restricted_company_keys():
     """Lowercased names of companies marked RMS Restricted in companies.json
     (empty on any read failure)."""

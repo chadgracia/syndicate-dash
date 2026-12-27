@@ -8675,6 +8675,7 @@ _pf_deals = [
 _pf_lm = {k: datetime(2026, 9, 1, tzinfo=timezone.utc)
           for k in (lf.PEOPLE_KEY, lf.PEOPLE_SLIM_KEY, lf.DEALS_KEY, lf.INTEREST_KEY, lf.COMPANIES_KEY)}
 _pf_s3, _pf_table = use_fixture({lf.PEOPLE_KEY: _pf_people, lf.INTEREST_KEY: {"buy": {"Perf Co": [3101]}},
+                                 lf.COMPANIES_KEY: {"companies": []},
                                  lf.DEALS_KEY: {"deals": _pf_deals}}, last_modified=_pf_lm)
 lf._closed_deals_cache["deals"] = []
 lf._closed_deals_cache["fetched_at"] = time.time()
@@ -14601,6 +14602,51 @@ check("compare unconfirmed (client): status() returns the fixed status before fe
       and "'.cmp-rank': st !== 'none' && !fixed" in lf.COMPARE_SCRIPT)
 reset_caches()
 lf._restore_log_cache.update({"by_deal": None, "loaded_at": 0.0})
+
+# --- RMS Restricted: the seller keeps their own deal, marked Restricted; no buyer demand, no nags ---
+def _rs_pages(flag, stage=lf.STAGE_FIRM):
+    reset_caches()
+    lf._req_cache_reset()
+    use_fixture({
+        "people.json": {"people": [
+            {"id": TENANT_PID, "full_name": "Sella Seller", "email": TENANT_EMAIL, "custom_fields": {}},
+            {"id": 5550, "full_name": "Bea Buyer", "email": "bea@buy.example", "custom_fields": {}}]},
+        "interest_people.json": {"buy": {"Badco": [5550]}},
+        "companies.json": {"companies": [{"id": 1, "name": "BadCo", "custom_fields": flag}]},
+        "deals.json": {"deals": [{"id": 8801, "name": "BadCo block", "company": {"name": "BadCo"},
+                                  "deal_stage": {"id": stage}, "people": [{"id": TENANT_PID}],
+                                  "custom_fields": cf_sell({**full_terms(), lf.DEADLINE_FIELD: "2020/01/01"}),
+                                  "updated_at": "2026-08-01T00:00:00Z"}]}})
+    lf._closed_deals_cache.update({"deals": [], "fetched_at": time.time()})
+    t = lf._resolve_tenant(TENANT_EMAIL)
+    ds = lf.get_firm_sell_deals(TENANT_PID)
+    kw = dict(deals=ds, person_id=TENANT_PID, anon_key_email=TENANT_EMAIL)
+    return (lf.render_my_deals_page("Sella", **kw), lf.render_overview_page("Sella", **kw),
+            lf.render_company_page("BadCo", "Sella", t, TENANT_EMAIL, "mydeals"), ds[0])
+
+
+_rs_flag = {lf.RMS_RESTRICTED_FIELD: [lf.RMS_RESTRICTED_ID]}
+for _rs_stage in (lf.STAGE_FIRM, lf.HOLD_STAGE_ID):
+    _rs_my, _rs_ov, _rs_co, _rs_deal = _rs_pages(_rs_flag, _rs_stage)
+    check(f"restricted ({_rs_stage}): My Deals and Overview keep the row with the Restricted badge, never Live",
+          all("8801" in p and lf.RESTRICTED_BADGE_HTML in p and "Live · shown to buyers" not in p
+              for p in (_rs_my, _rs_ov)))
+    check(f"restricted ({_rs_stage}): no nags (deadline, paperwork, terms)",
+          all("Extend deadline" not in p and "needed before introductions" not in p for p in (_rs_my, _rs_ov))
+          and lf._my_deal_row_chip_html(_rs_deal, "BadCo", "2020-01-01", {"stalled": True}, None, "active", False) == "—")
+    check(f"restricted ({_rs_stage}): company page keeps the deal, says restricted, shows no buyer demand",
+          "BadCo block" in _rs_co and lf._esc(lf.RESTRICTED_COMPANY_NOTE) in _rs_co
+          and "Not available: this company is restricted." in _rs_co and "Interested buyers</a>" in _rs_co
+          and 'class="buyer-grid"' not in _rs_co)
+_rs_my, _rs_ov, _rs_co, _rs_deal = _rs_pages({})
+check("not restricted: same fixture is untouched (Live, no notice)",
+      "Live · shown to buyers" in _rs_my and "estricted" not in lf._my_deal_visibility_badge_html(_rs_deal, None, False)
+      and lf._esc(lf.RESTRICTED_COMPANY_NOTE) not in _rs_co and "Interested buyers (" in _rs_co)
+_rs_pages(_rs_flag)
+check("restricted: a won deal still says Sold",
+      lf._my_deal_visibility_state(_rs_deal, None, False, is_won=True) == "sold")
+reset_caches()
+lf._req_cache_reset()
 
 print(f"\n{passed} passed, {failed} failed")
 if failed:
