@@ -22522,6 +22522,10 @@ COMPARE_UNRANKED_DIVIDER = "Fees not yet provided"
 COMPARE_CONFIRM_FEES_PROMPT = "Confirm your remaining fees to rank accurately."
 COMPARE_ADD_FEES_PROMPT = "Add your fees to be ranked against the other offerings."
 COMPARE_ASK_URL = "https://trades.graciagroup.com/deal/{}"
+# Signed-in non-tenants (buyers) are sent to the gated Compare page on trades (SPVs and
+# direct transfers) and may not post "beat this" here. False = the old buyer view.
+COMPARE_BUYERS_TO_TRADES = True
+COMPARE_TRADES_URL = "https://trades.graciagroup.com/?view=compare"
 COMPARE_VIEW_DEAL_LABEL = "View deal →"
 COMPARE_SHARE_CLASS_LABELS = {5077831: "Common", 5077834: "Preferred", 5077912: "Mixed", 5077915: "Any"}
 COMPARE_OUTCOMES = (2, 5, 10)
@@ -25018,7 +25022,7 @@ def _handle_compare_beat(event):
     else:
         email = _read_identity_email(event)
         buyer = email.strip().lower() if email else ""
-        if not buyer or set(body) - allowed:
+        if COMPARE_BUYERS_TO_TRADES or not buyer or set(body) - allowed:
             return _json_response({"error": "forbidden"}, 403)
     if _resolve_tenant(buyer) is not None or _tenant_access_status(buyer)[0] in ("pending", "rejected"):
         return _json_response({"error": "forbidden"}, 403)
@@ -25111,6 +25115,12 @@ def _handle_compare_beat(event):
     except Exception as ex:
         print(f"compare_beat: rate-limit write failed: {type(ex).__name__}: {ex}")
     return _json_response({"ok": True})
+
+
+def _compare_trades_redirect(query):
+    company = str(query.get("company") or "").strip()
+    loc = COMPARE_TRADES_URL + (f"&company={urllib.parse.quote(company, safe='')}" if company else "")
+    return {"statusCode": 302, "headers": {"Location": loc, "Cache-Control": "no-store"}, "body": ""}
 
 
 def _handle_compare_view(query, is_admin_key, view_as, tenant, identity_email, edit_mode, viewer_name, cef_html):
@@ -25580,7 +25590,10 @@ def _lambda_handler_impl(event, context):
             return _html_response(_message_page("Not enabled", NOT_ENABLED_MESSAGE, show_signout=True))
         tenant = _access_entry if _access == "ok" else None
         if not tenant and query.get("view") == "compare":
-            # The ONLY view a signed-in non-tenant may open: buyer view.
+            # Buyers compare on trades, behind its deal gate (Investor Level); this
+            # view never checks the level, so it is for sellers and admin only.
+            if COMPARE_BUYERS_TO_TRADES:
+                return _compare_trades_redirect(query)
             return _handle_compare_view(query, False, "", None, identity_email, False, "", "")
         if not tenant:
             if query.get("welcome") == "1":

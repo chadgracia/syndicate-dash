@@ -2231,7 +2231,7 @@ check("the notes write actually set the notes field", last["ExpressionAttributeV
 resp2 = lf.lambda_handler(post_event({"deal_id": "805", "notes": "Should be blocked"},
                                       cookies=[tenant_cookie(TENANT_A_EMAIL)]), None)
 check("tenant CANNOT write notes on a non-disclosed (Matched-only) row -> 403", resp2["statusCode"] == 403)
-resp3 = lf.lambda_handler(post_event({"deal_id": "802", "deadline": "2026-12-01"}, cookies=[tenant_cookie(TENANT_A_EMAIL)]), None)
+resp3 = lf.lambda_handler(post_event({"deal_id": "802", "deadline": (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%d")}, cookies=[tenant_cookie(TENANT_A_EMAIL)]), None)
 check("tenant still CANNOT write a deadline -> 403 (unchanged)", resp3["statusCode"] == 403)
 
 def _hist_texts(buyer_id, tenant, email, edit_mode):
@@ -11549,6 +11549,22 @@ def _cmp_get(query, cookies=None):
 
 
 _cmp_s3, _cmp_table = _cmp_fixture()
+# Buyers go to the gated page on trades; sellers and admin stay here.
+_cb_r = [_cmp_get(q, [tenant_cookie(CMP_BUYER)]) for q in
+         ({"view": "compare"}, {"view": "compare", "company": "7001"}, {"view": "compare", "company": "A&b=1"})]
+check("compare: a signed-in non-tenant is redirected to trades, with no terms in the response",
+      [(r["statusCode"], r["headers"]["Location"], r["body"]) for r in _cb_r] == [
+          (302, lf.COMPARE_TRADES_URL + x, "") for x in ("", "&company=7001", "&company=A%26b%3D1")])
+check("compare: seller, admin and admin view_as a buyer keep this view",
+      all(_cmp_get(dict({"view": "compare", "company": "7001"}, **q), c)["statusCode"] == 200 for q, c in (
+          ({}, [tenant_cookie(CMP_SELLER)]), ({"key": ADMIN_KEY}, []), ({"key": ADMIN_KEY, "view_as": CMP_BUYER}, []))))
+lf._req_cache_reset()
+check("compare beat: a buyer's own post is refused here (trades has its own)",
+      lf.lambda_handler({"requestContext": {"http": {"method": "POST"}}, "rawPath": "/",
+                         "queryStringParameters": {"action": "compare_beat"}, "cookies": [tenant_cookie(CMP_BUYER)],
+                         "body": json.dumps({"company": "7001"})}, None)["statusCode"] == 403)
+lf.COMPARE_BUYERS_TO_TRADES = False   # the checks below cover the buyer rendering admin view_as still uses
+_cmp_s3, _cmp_table = _cmp_fixture()
 _cmp_admin_idx = _cmp_get({"key": ADMIN_KEY, "view": "compare"})["body"]
 check("compare index (admin): Varda Space with 4 offerings (Hold included), searchable",
       "Varda Space" in _cmp_admin_idx and "4 offerings" in _cmp_admin_idx and 'id="cmp-search"' in _cmp_admin_idx)
@@ -11679,7 +11695,7 @@ check("compare tenant view: complete own row -> no partial note, prompts hidden"
       and '<div class="cmp-prompt cmp-prompt-confirm" hidden>Confirm your remaining fees to rank accurately.</div>' in _ct)
 _cmp_blank_own = json.loads(json.dumps(_cmp_d1))
 _cmp_blank_own["custom_fields"].pop(lf.MGMT_FEE_FIELD)
-_cmp_blank_own["updated_at"] = "2026/10/29 10:00:00 -0400"
+_cmp_blank_own["updated_at"] = _cmp_ts(0)
 _cmp_s3.objs["deal-fresh/6001.json"] = {"fetched_at": "2026-10-29T14:00:00+00:00", "deal": _cmp_blank_own}
 _ctb = _cmp_get({"view": "compare", "company": "7001"}, [tenant_cookie(CMP_SELLER)])["body"]
 _ctb_own = _ctb[_ctb.rindex("<tr", 0, _ctb.index(">Your offering<")):]
@@ -11693,7 +11709,7 @@ check("compare: seller's partial row -> rank line + 'Confirm your remaining fees
 _cmp_none_own = json.loads(json.dumps(_cmp_d1))
 for _f in (lf.SELLER_FEE_FIELD, lf.MGMT_FEE_FIELD, lf.CARRY_FIELD):
     _cmp_none_own["custom_fields"].pop(_f)
-_cmp_none_own["updated_at"] = "2026/10/29 10:00:00 -0400"
+_cmp_none_own["updated_at"] = _cmp_ts(0)
 _cmp_s3.objs["deal-fresh/6001.json"] = {"fetched_at": "2026-10-29T14:00:00+00:00", "deal": _cmp_none_own}
 _ctn = _cmp_get({"view": "compare", "company": "7001"}, [tenant_cookie(CMP_SELLER)])["body"]
 _ctn_own = _ctn[_ctn.rindex("<tr", 0, _ctn.index(">Your offering<")):]
@@ -11871,7 +11887,7 @@ ses_calls.clear()
 _cmp_live[0]["custom_fields"].pop(lf.MGMT_FEE_FIELD, None)
 _cmp_s3.objs["deal-fresh/6001.json"] = {"fetched_at": "2026-10-30T14:00:00+00:00",
                                         "deal": dict(json.loads(json.dumps(_cmp_live[0])),
-                                                     updated_at="2026/10/30 10:00:00 -0400")}
+                                                     updated_at=_cmp_ts(0))}
 _ctp = _cmp_get({"view": "compare", "company": "7001"}, [tenant_cookie(CMP_SELLER)])["body"]
 _r = _cmp_post({"deal_id": "6001", "field": "mgmt", "value": 1})
 _ctf = _cmp_get({"view": "compare", "company": "7001"}, [tenant_cookie(CMP_SELLER)])["body"]
@@ -11988,7 +12004,7 @@ check("compare Best chip: client script applies chip/highlight only to rank 1 (r
       and "function showBest(r, isEntry) { return r === 1 && !isEntry; }" in lf.COMPARE_SCRIPT)
 _cmp_tie = json.loads(json.dumps(_cmp_d2))
 _cmp_tie["custom_fields"].update({lf.SELLER_FEE_FIELD: 4, lf.MGMT_FEE_FIELD: 0, lf.CARRY_FIELD: 0})
-_cmp_tie["updated_at"] = "2026/10/31 10:00:00 -0400"
+_cmp_tie["updated_at"] = _cmp_ts(0)
 _cmp_s3.objs["deal-fresh/6002.json"] = {"fetched_at": "2026-10-31T14:00:00+00:00", "deal": _cmp_tie}
 _cbt = _cmp_get({"view": "compare", "company": "7001"}, [tenant_cookie(CMP_BUYER)])["body"]
 _cat = _cmp_get({"key": ADMIN_KEY, "view": "compare", "company": "7001"})["body"]
@@ -12046,7 +12062,7 @@ check("compare: Offering cell carries 'Last confirmed <date>'; fee cells compact
 
 _cmp_min_deal = json.loads(json.dumps(_cmp_d2))
 _cmp_min_deal["custom_fields"][lf.TICKET_MIN_FIELD] = 250_000
-_cmp_min_deal["updated_at"] = "2026/10/31 10:00:00 -0400"
+_cmp_min_deal["updated_at"] = _cmp_ts(0)
 _cmp_s3.objs["deal-fresh/6002.json"] = {"fetched_at": "2026-10-31T14:00:00+00:00", "deal": _cmp_min_deal}
 _cb3 = _cmp_get({"view": "compare", "company": "7001"}, [tenant_cookie(CMP_BUYER)])["body"]
 _cb3_b = _cb3[_cb3.rindex("<tr", 0, _cb3.index(">Offering B<")):]
@@ -12747,10 +12763,10 @@ def _bsa_rows(html):
 
 _bsa_sell = json.loads(json.dumps(_cmp_d1))
 _bsa_sell["custom_fields"][lf.AGENT_AGREEMENT_FIELD] = [6354277]
-_bsa_sell["updated_at"] = "2026/10/31 10:00:00 -0400"
+_bsa_sell["updated_at"] = _cmp_ts(0)
 _bsa_buy = json.loads(json.dumps(_cmp_d2))
 _bsa_buy["custom_fields"][lf.AGENT_AGREEMENT_FIELD] = [6354274]
-_bsa_buy["updated_at"] = "2026/10/31 10:00:00 -0400"
+_bsa_buy["updated_at"] = _cmp_ts(0)
 _bsa_none = _cmp_get({"view": "compare", "company": "7001"}, [tenant_cookie(CMP_BUYER)])["body"]
 _cmp_s3.objs["deal-fresh/6001.json"] = {"fetched_at": "2026-10-31T14:00:00+00:00", "deal": _bsa_sell}
 _cmp_s3.objs["deal-fresh/6002.json"] = {"fetched_at": "2026-10-31T14:00:00+00:00", "deal": _bsa_buy}
