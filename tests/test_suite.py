@@ -12259,7 +12259,7 @@ for _rn, (_q, _ck, _m, _bd) in {
 _r_bad_login = _req({}, [], path="/login/not-a-valid-token")
 check("disclosure: login-link handler response carries no footer",
       lf.RMS_DISCLOSURE_MARKER not in (_r_bad_login.get("body") or ""))
-_cmp_note = '<p class="cmp-info-note">For informational purposes only. Actual fees may vary during onboarding.</p>'
+_cmp_note = '<p class="cmp-info-note">Hypothetical illustration, for educational and informational purposes only. These figures are mathematical estimates based on the assumptions you choose. They do not reflect actual investment results, do not predict how any investment will perform and are not guarantees of future results. Results will vary with each use and over time. Real returns may be much lower, and an entire investment can be lost. The order comes only from the calculation and is not a recommendation. Actual fees may vary during onboarding.</p>'
 _cn_buyer = _req({"view": "compare", "company": "7001"}, _buyer_ck)["body"]
 _cn_seller = _req({"view": "compare", "company": "7001"}, _seller_ck)["body"]
 _cn_admin = _req({"key": ADMIN_KEY, "view": "compare", "company": "7001"})["body"]

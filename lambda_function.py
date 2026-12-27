@@ -23893,7 +23893,7 @@ COMPARE_COMMISSION_NOTE = ("RMS commission is added on top of your investment an
 COMPARE_SELLER_COMMISSION_LINE = ("Buyers pay a separate RMS commission on top, the same on every offering — "
                                   "your fees are what set the ranking.")
 COMPARE_ADMIN_COMMISSION_NOTE = "(standard — use view_as to preview a client)"
-COMPARE_INFO_NOTE = "For informational purposes only. Actual fees may vary during onboarding."
+COMPARE_INFO_NOTE = "Hypothetical illustration, for educational and informational purposes only. These figures are mathematical estimates based on the assumptions you choose. They do not reflect actual investment results, do not predict how any investment will perform and are not guarantees of future results. Results will vary with each use and over time. Real returns may be much lower, and an entire investment can be lost. The order comes only from the calculation and is not a recommendation. Actual fees may vary during onboarding."
 
 
 def compare_commission_base_rate(investment):
