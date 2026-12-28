@@ -10381,7 +10381,7 @@ def _deal_terms_missing(deal):
             # Same raw-field read _deal_deadline_text uses (before any
             # deadline_override) -- empty/None = missing.
             if _deal_deadline_text(deal) is None:
-                missing.append("Deadline to Commit")
+                missing.append("Deadline to Wire")
     return missing
 
 
