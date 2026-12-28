@@ -37,6 +37,9 @@ import lambda_function as lf
 lf.S3_VERSION_TTL_SECONDS = 0  # see reset_caches
 
 ADMIN_KEY = "test-admin-key"
+# Older fixtures use past deadlines on purpose; the deadline gate has its own
+# section at the end of this file, which switches it on.
+os.environ["DEADLINE_GATE"] = "off"
 
 
 # ======================================================================
@@ -14645,6 +14648,91 @@ check("not restricted: same fixture is untouched (Live, no notice)",
 _rs_pages(_rs_flag)
 check("restricted: a won deal still says Sold",
       lf._my_deal_visibility_state(_rs_deal, None, False, is_won=True) == "sold")
+reset_caches()
+lf._req_cache_reset()
+
+# --- Deadline gate: a passed deadline hides every intro detail until updated or cancelled ---
+DG_MATE = "mate@gateco.example"
+DG_EMAIL = "gina@gateco.example"
+
+
+def _dg_setup(deals_cf, stage=lf.STAGE_FIRM, fresh=None, table_items=None, company="Gate Co"):
+    deals = [{"id": did, "name": f"{company} block {did}", "company": {"name": company},
+              "deal_stage": {"id": stage}, "people": [{"id": 7001}], "primary_contact_id": 7001,
+              "custom_fields": cf_sell({**full_terms(), **cf}), "updated_at": "2026/08/01 00:00:00 +0000"}
+             for did, cf in deals_cf.items()]
+    deals.append({"id": 9905, "name": "Gate Co buy", "company": {"name": "Gate Co"},
+                  "deal_stage": {"id": lf.STAGE_MATCHED}, "people": [{"id": 7003}, {"id": 7001}],
+                  "primary_contact_id": 7003, "custom_fields": cf_status(lf.INTRO_STATUS_INTRODUCED_ID),
+                  "updated_at": "2026/08/01 00:00:00 +0000"})
+    objs = {"people.json": {"people": [
+                {"id": 7001, "full_name": "Gina Gate", "email": DG_EMAIL, "custom_fields": {}},
+                {"id": 7002, "full_name": "Mate Gate", "email": DG_MATE, "custom_fields": {}},
+                {"id": 7003, "full_name": "Secretbuyer Smith", "email": "s@buyer.example", "custom_fields": {}}]},
+            "interest_people.json": {"buy": {}}, "companies.json": {"companies": []}, "deals.json": {"deals": deals}}
+    use_fixture(objs, table_items=table_items)
+    lf._req_cache_reset()
+    lf._closed_deals_cache.update({"deals": [], "fetched_at": time.time()})
+    lf._deal_fresh_overlays = lambda ids=(): {str(k): v for k, v in (fresh or {}).items()}
+    return {str(d["id"]): d for d in deals}
+
+
+def _dg_get(email=DG_EMAIL, **q):
+    lf._req_cache_reset()
+    ev = {"requestContext": {"http": {"method": "GET"}}, "queryStringParameters": q}
+    if email:
+        ev["cookies"] = [tenant_cookie(email)]
+    return lf.lambda_handler(ev, None)["body"]
+
+
+_dg_real_overlays = lf._deal_fresh_overlays
+os.environ["DEADLINE_GATE"] = ""
+os.environ["FORM_HMAC_SECRET"] = "test-key"
+_DG_PAST, _DG_OK = {lf.DEADLINE_FIELD: "2026/01/05"}, {lf.DEADLINE_FIELD: iso_dash(30).replace("-", "/")}
+_DG_ROUTES = [{}, {"tab": "overview"}, {"tab": "intros"}, {"company": "Gate Co"}, {"buyer": "7003"}]
+_dg_deals = _dg_setup({9901: _DG_PAST, 9902: _DG_OK})
+for _q in _DG_ROUTES:
+    _b = _dg_get(**_q)
+    check(f"deadline gate: {_q or 'default landing'} shows only the gate, no buyer identity",
+          lf.DEADLINE_GATE_TITLE in _b and "Secretbuyer" not in _b and "s@buyer.example" not in _b)
+_b = _dg_get(tab="intros")
+check("deadline gate: lists only the overdue deal, with its signed form link",
+      "Gate Co block 9901" in _b and "Gate Co block 9902" not in _b
+      and lf._esc(lf._deal_update_form_url(9901)) in _b and "rms-disclosure" in _b)
+check("deadline gate: a teammate is gated too", lf.DEADLINE_GATE_TITLE in _dg_get(email=DG_MATE, tab="intros"))
+check("deadline gate: buyer photo falls back to an anonymous avatar", "SS" not in _dg_get(photo="7003")
+      and "<svg" in _dg_get(photo="7003"))
+check("deadline gate: My Deals and Demand Board stay open",
+      all(lf.DEADLINE_GATE_TITLE not in _dg_get(tab=t) for t in ("mydeals", "demand")))
+check("deadline gate: the pages left open carry no introduced buyer's identity",
+      all("Secretbuyer" not in _dg_get(tab=t) and "s@buyer.example" not in _dg_get(tab=t) for t in ("mydeals", "demand")))
+check("deadline gate: admin Tenant view is gated, Admin view is not",
+      lf.DEADLINE_GATE_TITLE in _dg_get(email=None, key=ADMIN_KEY, view_as=DG_EMAIL, tab="intros")
+      and lf.DEADLINE_GATE_TITLE not in _dg_get(email=None, key=ADMIN_KEY, view_as=DG_EMAIL, tab="intros", edit="1"))
+_dg_body = json.loads(lf.lambda_handler(post_event({"deal_id": "9901", "deadline": iso_dash(20)},
+                                                   cookies=[tenant_cookie(DG_EMAIL)]), None)["body"])
+check("deadline gate: the one-field deadline edit can't skip confirming the terms",
+      _dg_body.get("error") == lf.DEADLINE_EDIT_REFUSAL)
+_dg_upd = dict(_dg_deals["9901"], updated_at="2026/12/20 00:00:00 +0000")
+_dg_setup({9901: _DG_PAST}, fresh={9901: dict(_dg_upd, custom_fields={**_dg_upd["custom_fields"], **_DG_OK})})
+check("deadline gate: opens on the next load after the form is confirmed",
+      "Secretbuyer" in _dg_get(tab="intros"))
+_dg_setup({9901: _DG_PAST}, fresh={9901: dict(_dg_upd, deal_stage={"id": lf.OBSOLETE_STAGE_ID})})
+check("deadline gate: opens on the next load after a cancel", lf.DEADLINE_GATE_TITLE not in _dg_get(tab="intros"))
+_dg_setup({9901: _DG_PAST}, fresh={9901: dict(_dg_upd, deal_stage={"id": lf.HOLD_STAGE_ID})})
+check("deadline gate: Hold doesn't clear it", lf.DEADLINE_GATE_TITLE in _dg_get(tab="intros"))
+_dg_setup({9901: {}, 9902: _DG_OK})
+check("deadline gate: blank or future deadlines never gate", "Secretbuyer" in _dg_get(tab="intros"))
+_dg_setup({9901: _DG_PAST}, stage=lf.OBSOLETE_STAGE_ID)
+check("deadline gate: a closed deal never gates", lf.DEADLINE_GATE_TITLE not in _dg_get(tab="intros"))
+_dg_setup({9901: _DG_PAST}, company="Gate Co$")
+check("deadline gate: a public company never gates", lf.DEADLINE_GATE_TITLE not in _dg_get(tab="intros"))
+_dg_setup({9901: _DG_PAST})
+os.environ["DEADLINE_GATE"] = "off"
+check("deadline gate: DEADLINE_GATE=off switches it off", "Secretbuyer" in _dg_get(tab="intros"))
+_dg_today = lf.datetime.now(lf.timezone.utc).date().isoformat()
+check("deadline gate: never on the deadline day itself", not lf._deadline_gate_past(_dg_today))
+lf._deal_fresh_overlays = _dg_real_overlays
 reset_caches()
 lf._req_cache_reset()
 

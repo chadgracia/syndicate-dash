@@ -21433,6 +21433,9 @@ def _handle_update_intro(event):
         if (_deal_is_public(deal) or _is_won_stage(tenant_rsid)
                 or _is_closed_down_stage(tenant_rsid)):
             return _json_response({"error": f"This deal is closed — its {what} can't be changed."}, 409)
+        # Past deadline: only the update form (all terms confirmed) moves it.
+        if tenant_deadline_edit and _deadline_gate_on() and _deadline_gate_deal_past(deal, old_entry):
+            return _json_response({"error": DEADLINE_EDIT_REFUSAL}, 409)
     if net_price is not None and is_admin and not _deal_is_sell(deal):
         # Net is editable on Sell deals only (Buy deals' gross is read-only).
         return _json_response({"error": "Net price can be edited on Sell deals only."}, 403)
@@ -25197,6 +25200,113 @@ def _handle_compare_view(query, is_admin_key, view_as, tenant, identity_email, e
                                               commission=commission, viewer_ids=viewer_ids))
 
 
+# ── Deadline gate (Dec 28 2026, Chad) ───────────────────────────────────────
+# A seller team with a live Sell deal whose deadline has passed sees no intro
+# details (Overview, Active Intros, company and buyer pages, buyer photos)
+# until every such deal is cancelled, or updated and confirmed on the update
+# form (which requires all terms and a new deadline). My Deals, Demand Board
+# and Compare stay open: they carry no introduced buyer's identity. Admin view
+# is never gated; admin Tenant view shows the gate like the tenant sees it.
+# Env DEADLINE_GATE=off switches it off without a deploy.
+DEADLINE_GATE_TITLE = "Update your deals to see your introductions"
+DEADLINE_GATE_TEXT = ("The deadline has passed on the deals below. Please set a new deadline and confirm all the "
+                      "terms, or cancel the deal. Your introductions and buyer details will open again as soon as "
+                      "every deal here is done.")
+DEADLINE_GATE_HOLD_TEXT = "Putting a deal on hold doesn't clear it from this list."
+DEADLINE_GATE_BUTTON = "Update or cancel"
+DEADLINE_EDIT_REFUSAL = ("This deadline has passed. Please use the update form to set a new one and confirm the "
+                         "deal's terms, or cancel the deal.")
+
+
+def _deadline_gate_on():
+    return (os.environ.get("DEADLINE_GATE") or "").strip().lower() != "off"
+
+
+def _deadline_gate_past(deadline):
+    """Past in every US time zone (same slack as the tenant deadline edit),
+    so a deal is never gated on its own deadline day."""
+    dt = _parse_dt(deadline) if deadline else None
+    return bool(dt and dt.date() < _tenant_deadline_min_date())
+
+
+def _deadline_gate_deal_past(deal, entry):
+    """The deal's passed deadline (ISO), or None when it doesn't gate: closed,
+    public, RMS Restricted, no deadline, or a deadline not passed yet."""
+    if (not _deal_is_sell(deal) or deal.get("is_archived") or _deal_is_public(deal)
+            or _deal_is_closed_archive(_resolve_deal_stage(deal, entry)) or _deal_is_rms_restricted(deal)):
+        return None
+    deadline = _resolve_deal_deadline(deal, entry)
+    return deadline if _deadline_gate_past(deadline) else None
+
+
+def _deadline_gate_rows(person_id, tenant_email):
+    """[(deal, deadline)] gating this viewer's firm/team, oldest deadline
+    first; [] = open. The deal-fresh overlay is read only when the snapshot
+    says someone is overdue, so an update or cancel on the form opens the desk
+    on the next page load. A lookup error leaves the desk open (logged)."""
+    if person_id is None or not _deadline_gate_on():
+        return []
+    try:
+        details, _ = get_intro_details(tenant_email)
+
+        def _past(deal):
+            return _deadline_gate_deal_past(deal, details.get(str(deal.get("id"))) or {})
+
+        overdue = [d for d in get_firm_sell_deals(person_id) if _past(d)]
+        if not overdue:
+            return []
+        fresh = _deal_fresh_overlays([d.get("id") for d in overdue])
+        overdue = [_merge_deal_fresh([d], {k: v for k, v in fresh.items() if k == str(d.get("id"))})[0]
+                   for d in overdue]
+        rows = [(d, _past(d)) for d in overdue]
+        return sorted([r for r in rows if r[1]], key=lambda r: (r[1], str(r[0].get("id"))))
+    except Exception as e:
+        print(f"deadline gate: lookup failed, desk left open: {type(e).__name__}: {e}")
+        return []
+
+
+def render_deadline_gate_page(rows, header_html):
+    items = []
+    for deal, deadline in rows:
+        url = _deal_update_form_url(deal.get("id")) or "mailto:cgracia@rainmakersecurities.com"
+        items.append(
+            f'<li class="dg-row"><div><div class="dg-name">{_esc(_deal_company_name(deal) or _deal_title(deal))}</div>'
+            f'<div class="dg-sub">{_esc(_deal_title(deal))}</div>'
+            f'<div class="dg-late">Deadline passed {_esc(_fmt_short_date(deadline) or deadline)}</div></div>'
+            f'<a class="dg-btn" href="{_esc(url)}" target="_blank" rel="noopener noreferrer">'
+            f'{DEADLINE_GATE_BUTTON} &rarr;</a></li>')
+    body = f"""<style>
+  .dg-card {{ max-width: 720px; margin: 8px auto 0; background: var(--card); border: 1px solid var(--line);
+             border-radius: 12px; padding: 28px; }}
+  .dg-card h1 {{ font-size: 22px; margin: 0 0 10px; }}
+  .dg-card p {{ font-size: 15px; line-height: 1.55; margin: 0 0 12px; }}
+  .dg-card p.dg-muted {{ color: var(--muted); font-size: 13px; margin: 14px 0 0; }}
+  .dg-list {{ list-style: none; margin: 18px 0 0; padding: 0; }}
+  .dg-row {{ display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+            padding: 14px 0; border-top: 1px solid var(--line); }}
+  .dg-name {{ font-weight: 700; }}
+  .dg-sub {{ color: var(--muted); font-size: 13px; margin-top: 2px; }}
+  .dg-late {{ color: #b23b3b; font-weight: 600; font-size: 13px; margin-top: 4px; }}
+  .dg-card a.dg-btn {{ background: var(--qp); color: #fff; font-weight: 600; font-size: 14px; padding: 10px 16px;
+                      border-radius: 999px; white-space: nowrap; }}
+</style>
+<div class="dg-card">
+  <h1>{DEADLINE_GATE_TITLE}</h1>
+  <p>{DEADLINE_GATE_TEXT}</p>
+  <ul class="dg-list">{"".join(items)}</ul>
+  <p class="dg-muted">{DEADLINE_GATE_HOLD_TEXT} Already done? <a href="">Check again</a></p>
+</div>
+<script>
+(function () {{
+  var away = false;
+  document.addEventListener('visibilitychange', function () {{
+    if (document.hidden) {{ away = true; }} else if (away) {{ location.reload(); }}
+  }});
+}})();
+</script>"""
+    return _compare_shell(DEADLINE_GATE_TITLE, header_html, body)
+
+
 def _perf_infer_page(query):
     """A best-effort page label for the TIMING line, resolved from the raw
     query string alone -- before any of _lambda_handler_impl's own
@@ -25679,6 +25789,19 @@ def _lambda_handler_impl(event, context):
     if query.get("view") == "compare":
         return _handle_compare_view(query, is_admin_key, view_as, tenant, account_email, edit_mode,
                                     viewer_name, cef_html)
+
+    # Deadline gate: tenants (and admin Tenant view) see no intro details
+    # while a live Sell deal of theirs is past its deadline.
+    if tenant is not None and not edit_mode and (
+            query.get("company") or query.get("buyer") or query.get("photo") or tab in (None, "overview", "intros")):
+        gate_rows = _deadline_gate_rows(tenant.get("person_id"), anon_key_email)
+        if gate_rows:
+            if query.get("photo"):
+                return _svg_response(_avatar_svg("?"))
+            gate_nav = _nav_html("intros" if tab == "intros" else "overview", viewer_name, key=nav_key,
+                                 view_as=nav_view_as, edit_flag=edit_mode, cef_html=cef_html,
+                                 account_email=account_email, person_id=tenant.get("person_id"))
+            return _html_response(render_deadline_gate_page(gate_rows, gate_nav))
 
     # Company detail page: same auth resolution as the tabs above, just a
     # different route param.

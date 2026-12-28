@@ -90,6 +90,12 @@ Stages: Inquiry 2109142, Firm 111800, Matched 2381534, LOI 2517909, Transfer Not
 ## RMS Restricted companies (Dec 27 2026, Chad)
 - A seller keeps their own deal, marked "Restricted · not shown to buyers" (_my_deal_visibility_state "restricted", after "sold", before terms/Hold). No next steps or paperwork nags, no buyer count, never counted live. Company page: RESTRICTED_COMPANY_NOTE and no buyer demand for tenants (admin edit view keeps it). Everyone else never sees it: Demand Board and Compare already drop restricted companies. Source: companies.json flag (_rms_restricted_company_keys, memoized per request).
 
+## Deadline gate (Dec 28 2026, Chad)
+- A tenant team with a live Sell deal (Hold included) past its deadline sees render_deadline_gate_page instead of Overview, Active Intros, ?company= and ?buyer= (?photo= -> "?" avatar) until EVERY such deal is cancelled, or updated and confirmed on deal-update-form (all required terms + a new deadline). My Deals, Demand Board and Compare stay open (no introduced buyer's identity there; tested). Admin view never gated; admin Tenant view is.
+- One helper _deadline_gate_rows(person_id, tenant_email); per-deal rule _deadline_gate_deal_past (closed, public, RMS Restricted and blank deadlines never gate; past = before _tenant_deadline_min_date, so never on the deadline day). Reads the deal-fresh overlay only when someone is overdue, so the form's save opens the desk on the next load. Lookup error -> open, logged.
+- Tenant one-field deadline edit on a gating deal -> 409 DEADLINE_EDIT_REFUSAL (it would skip confirming the terms). Switch: env DEADLINE_GATE=off.
+- deal-update-form counterpart: sell deals past their deadline show a notice, no "Still active" button, and direct sells with a stored deadline get a deadline field; past dates are refused.
+
 ## Closed deals are a read-only archive (both rules)
 - Tenants (incl. admin Tenant view): Sell deals at Won/Lost/Obsolete/Trade Broken (resolved stage, _deal_is_closed_archive) and the intros on them (paused rows) show for reference only — no Update/Hold/Cancel, no Re-Open Deal, no "Reopen →" chip, no update-form link, no deadline/valuation/net/fee editors, no intro status writes. Works for closed-list deals (get_deals_list merges both sources).
 - UI: _deal_action_html(admin=False) renders nothing for closed-down; _my_deal_action_chip_html(admin=False) archived -> ""; _reopen_deal_button_html needs the admin key (passed only under edit_mode). Admin view (edit_mode) keeps Reopen + Re-Open Deal.
