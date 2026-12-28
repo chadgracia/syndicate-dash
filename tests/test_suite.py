@@ -50,6 +50,11 @@ passed = 0
 failed = 0
 
 
+# The core-book reminder depends on the clock; only its own section runs it.
+_real_core_digest = lf._core_digest
+lf._core_digest = lambda now=None: {"sent": False}
+
+
 def check(label, cond):
     global passed, failed
     if cond:
@@ -14735,6 +14740,106 @@ check("deadline gate: never on the deadline day itself", not lf._deadline_gate_p
 lf._deal_fresh_overlays = _dg_real_overlays
 reset_caches()
 lf._req_cache_reset()
+
+# ======================================================================
+# Core book (admin ?view=core)
+# ======================================================================
+_cb_ctag = lf.CORE_TAGS_KEY
+def _cb_person(pid, name, firm, cid, tags=(), **cf):
+    return {"id": pid, "full_name": name, "first_name": name.split()[0], "email": f"{name.split()[0].lower()}@{firm.lower()}.com",
+            "company_id": cid, "company_name": firm, _cb_ctag: list(tags), "custom_fields": cf}
+def _cb_deal(did, co, side, stage, pc, ppl=(), size=2000000, status=None, **kw):
+    cf = {lf.DEAL_SIDE_FIELD: [side], lf.TICKET_MAX_FIELD: size}
+    if status:
+        cf[lf.INTRO_STATUS_FIELD] = [status]
+    cf.update(kw.pop("cf", {}))
+    return {"id": did, "name": f"{co} deal", "company": {"name": co}, "deal_stage": {"id": stage}, "primary_contact_id": pc,
+            "person_ids": [pc, *ppl], "custom_fields": cf, "updated_at": iso_ts(1), **kw}
+_CB_B, _CB_S = lf.DEAL_SIDE_BUY_ID, lf.DEAL_SIDE_SELL_ID
+_cb_people = {"people": [
+    _cb_person(7101, "Bea Buyer", "Beafund", 71, [55, 4614811], **{lf.IQF_FIELD: [6496840]}),
+    _cb_person(7102, "Sid Seller", "Sidfund", 72, [4614812]),
+    _cb_person(7103, "Sue Suggest", "Suefund", 73),
+    _cb_person(7104, "Rae Rainmaker", "Rainmaker Securities", 74),
+    _cb_person(7105, "Tim Tiny", "Tinyfund", 75)]}
+_cb_deals = [
+    _cb_deal(8101, "Intro Co", _CB_B, lf.STAGE_MATCHED, 7101, [7102], status=7207579, **{"updated_at": iso_ts(12)}),
+    _cb_deal(8102, "Want Co", _CB_B, lf.STAGE_INQUIRY, 7101),
+    _cb_deal(8103, "Want Co", _CB_S, lf.STAGE_FIRM, 7102),
+    _cb_deal(8104, "Late Co", _CB_S, lf.STAGE_FIRM, 7102, cf={lf.DEADLINE_FIELD: iso_dash(-9)}),
+    _cb_deal(8105, "Match Co", _CB_S, lf.STAGE_FIRM, 7102),
+    _cb_deal(8106, "Match Co", _CB_B, lf.STAGE_MATCHED, 7103, [7102], status=7207578),
+    _cb_deal(8107, "Won Co", _CB_B, 111802, 7103, [7104], closed_time=iso_ts(100)),
+    _cb_deal(8108, "Tiny Co", _CB_B, 111802, 7105, size=100000, closed_time=iso_ts(100))]
+def _cb_fixture(items=None):
+    reset_caches(); ses_calls.clear()
+    return use_fixture({lf.PEOPLE_KEY: _cb_people, lf.INTEREST_KEY: {"buy": {}}, lf.DEALS_KEY: {"deals": _cb_deals}},
+                       table_items=items, ses=FakeSES())
+def _cb_get(key=ADMIN_KEY, **q):
+    lf._req_cache_reset()
+    return lf.lambda_handler({"requestContext": {"http": {"method": "GET"}}, "rawPath": "/",
+                              "queryStringParameters": {"view": "core", **({"key": key} if key else {}), **q}}, None)
+def _cb_post(body, key=ADMIN_KEY):
+    lf._req_cache_reset()
+    r = lf.lambda_handler({"requestContext": {"http": {"method": "POST"}}, "rawPath": "/", "queryStringParameters": {"action": "core_save"},
+                           "body": json.dumps({"key": key, **body})}, None)
+    return r["statusCode"], json.loads(r["body"])
+_cb_saved = (lf._pipeline_get_person, lf._pipeline_send_json)
+_, _cb_t = _cb_fixture()
+check("core: admin key only", _cb_get(key=None)["statusCode"] == 403 and _cb_get(key="wrong")["statusCode"] == 403
+      and "Bea Buyer" not in _cb_get(key="wrong")["body"])
+_cb_b = _cb_get()["body"]
+check("core: tagged people land in their section", "Buyers (1)" in _cb_b and "Sellers (1)" in _cb_b)
+check("core: buyer next steps", "Intro Co: introduced, nothing new for 12 days" in _cb_b
+      and "Want Co: wants to buy, 1 live seller to show" in _cb_b)
+check("core: seller next steps", "Late Co: deadline passed" in _cb_b and "Want Co: 1 live buy order to match" in _cb_b
+      and "Match Co (Sue Suggest): matched, needs an agent agreement before the intro" in _cb_b)
+_cb_sug = _cb_b.split("<h2>Suggested</h2>")[1]
+check("core: suggestions screen by size and skip Rainmaker", "Sue Suggest" in _cb_sug and "Rae Rainmaker" not in _cb_sug and "Tim Tiny" not in _cb_sug)
+_cb_i = {i["sk"]: i for i in _cb_t.items if i.get("tenant") == lf.CORE_PARTITION}
+check("core: everyone gets a separate call slot, Tue-Thu", len({(i["next_call"], i["call_time"]) for i in _cb_i.values()}) == 2
+      and all(lf._parse_dt(i["next_call"]).weekday() in (1, 2, 3) for i in _cb_i.values()))
+_cb_first = {k: v["next_call"] + v["call_time"] for k, v in _cb_i.items()}
+_cb_get()
+check("core: slots don't move on reload", _cb_first == {i["sk"]: i["next_call"] + i["call_time"] for i in _cb_t.items if i.get("tenant") == lf.CORE_PARTITION})
+check("core: invitation never says it repeats", "monthly" not in _cb_b.lower() and "every month" not in _cb_b.lower() and "goals for 2027" in _cb_b)
+check("core: search", [p["pid"] for p in json.loads(_cb_get(search="tinyf")["body"])["people"]] == ["7105"])
+_cb_sent = []
+lf._pipeline_get_person = lambda pid: ({"id": int(pid), _cb_ctag: [55, 66]}, None)
+lf._pipeline_send_json = lambda path, m, p: (_cb_sent.append((path, m, p)), (True, None, 200, None))[1]
+check("core: save needs the admin key", _cb_post({"pid": "7103", "op": "mark", "side": "buyer", "on": True}, key="x")[0] == 403 and not _cb_sent)
+check("core: marking keeps the person's other tags", _cb_post({"pid": "7103", "op": "mark", "side": "buyer", "on": True})[0] == 200
+      and _cb_sent == [("/people/7103.json", "PUT", {"person": {_cb_ctag: [55, 66, 4614811]}})])
+check("core: a new mark shows before the hourly export", "Buyers (2)" in _cb_get()["body"])
+lf._pipeline_get_person = lambda pid: ({"id": int(pid)}, None)
+_cb_sent.clear()
+check("core: no live tag list -> nothing written", _cb_post({"pid": "7105", "op": "mark", "side": "buyer", "on": True})[0] == 502
+      and not _cb_sent and "Buyers (2)" in _cb_get()["body"])
+check("core: log a call -> note saved, next one about a month out", _cb_post({"pid": "7101", "op": "log", "text": "Wants <b>robotics</b>"})[0] == 200)
+_cb_bea = next(i for i in _cb_t.items if i.get("sk") == "person#7101")
+check("core: next call date moved and needs a new invitation", _cb_bea["next_call"] >= iso_dash(28) and _cb_bea["call_state"] == "to_invite")
+_cb_b = _cb_get()["body"]
+check("core: notes are escaped", "Wants &lt;b&gt;robotics" in _cb_b and "<b>robotics" not in _cb_b)
+check("core: bad input refused", _cb_post({"pid": "7101", "op": "log", "text": " "})[0] == 400 and _cb_post({"pid": "7101", "op": "carry", "value": "x"})[0] == 400
+      and _cb_post({"pid": "7101", "op": "call", "date": "soon", "time": "10:00"})[0] == 400 and _cb_post({"pid": "999", "op": "dismiss", "on": True})[0] == 404)
+_cb_post({"pid": "7105", "op": "dismiss", "on": True}); _cb_post({"pid": "7102", "op": "carry", "value": "To raise"})
+check("core: carry saved", '<option value="To raise" selected>' in _cb_get()["body"])
+# Morning reminder
+_cb_mon = lf.datetime(2027, 1, 11, 6, 30, tzinfo=lf.timezone.utc)
+_cb_today = lf._core_today
+_cb_items = [{"tenant": lf.CORE_PARTITION, "sk": "person#7101", "next_call": "2027-01-11", "call_time": "10:00", "call_state": "confirmed"},
+             {"tenant": lf.CORE_PARTITION, "sk": "person#7102", "next_call": "2027-01-13", "call_time": "10:00", "call_state": "to_invite"}]
+_cb_fixture(_cb_items)
+lf._core_today = lambda: _cb_mon.date()
+lf._req_cache_reset()
+_cb_r = [_real_core_digest(x) for x in (_cb_mon, _cb_mon, _cb_mon.replace(day=16), _cb_mon.replace(day=12, hour=14))]
+check("core: one reminder a day, weekday mornings, Chad only", [x["sent"] for x in _cb_r] == [True, False, False, False] and len(ses_calls) == 1
+      and ses_calls[0]["Destination"] == {"ToAddresses": ["cgracia@rainmakersecurities.com"]})
+_cb_txt = ses_calls[0]["Message"]["Body"]["Text"]["Data"]
+check("core: reminder lists today and the week, no key", "Call Bea Buyer" in _cb_txt and "Later this week" in _cb_txt and "Sid Seller" in _cb_txt and ADMIN_KEY not in _cb_txt)
+lf._core_today = _cb_today
+lf._pipeline_get_person, lf._pipeline_send_json = _cb_saved
+reset_caches(); lf._req_cache_reset()
 
 print(f"\n{passed} passed, {failed} failed")
 if failed:

@@ -96,6 +96,15 @@ Stages: Inquiry 2109142, Firm 111800, Matched 2381534, LOI 2517909, Transfer Not
 - Tenant one-field deadline edit on a gating deal -> 409 DEADLINE_EDIT_REFUSAL (it would skip confirming the terms). Switch: env DEADLINE_GATE=off.
 - deal-update-form counterpart: sell deals past their deadline show a notice, no "Still active" button, and direct sells with a stored deadline get a deadline field; past dates are refused.
 
+## Core book (Dec 28 2026, Chad) — admin ?key=ADMIN_KEY&view=core
+- Private short list of the buyers and sellers who really close: next steps + call schedule. "Core book" link in the admin strip. Never tenant-facing, never emails a client.
+- WHO: Pipeline person tags Core buyer 4614811 / Core seller 4614812 (`predefined_contacts_tag_ids`, carried in people-slim). Mark in Pipeline or on the page; the page PUTs the live tag list with only that tag changed and never writes when the live record has no tag list. A page mark wins 3 h (CORE_MARK_BRIDGE_SECONDS).
+- Everything else is Dynamo, tenant `__core_book__`, sk `person#<pid>` {marks, marked_at, next_call, call_time (New York), call_state, last_call, calls[], step, step_date, carry, dismissed} + `audit#core#...`. POST ?action=core_save {key, pid, op}.
+- Next steps (`_core_next_steps`) are read from Pipeline deals of the person's whole firm; Dynamo intro overrides are not read here.
+- Suggestions: on a $500K+ trade closed in the last 3 years, or introduced now on a $1M+ deal; `_person_block_reason` people never.
+- Calls: first slot from CORE_FIRST_CALL_DATE, Tue-Thu 10:00/10:30/11:00 New York; logging a call books the next free slot 28+ days out. The invitation text must NEVER say the calls repeat.
+- `_core_digest`: chained after rebuild_slim, one email to Chad on weekday mornings (05:00-09:59 UTC) only when a call or dated step is due; Mondays also list the week. Dedupe sk `digest#<date>`.
+
 ## Closed deals are a read-only archive (both rules)
 - Tenants (incl. admin Tenant view): Sell deals at Won/Lost/Obsolete/Trade Broken (resolved stage, _deal_is_closed_archive) and the intros on them (paused rows) show for reference only — no Update/Hold/Cancel, no Re-Open Deal, no "Reopen →" chip, no update-form link, no deadline/valuation/net/fee editors, no intro status writes. Works for closed-list deals (get_deals_list merges both sources).
 - UI: _deal_action_html(admin=False) renders nothing for closed-down; _my_deal_action_chip_html(admin=False) archived -> ""; _reopen_deal_button_html needs the admin key (passed only under edit_mode). Admin view (edit_mode) keeps Reopen + Re-Open Deal.

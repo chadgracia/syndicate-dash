@@ -2229,7 +2229,7 @@ PEOPLE_SLIM_KEY = "syndicate-dash/people-slim.json"
 PEOPLE_SLIM_FIELDS = ("id", "email", "email2", "home_email", "emails", "name", "first_name", "last_name", "full_name", "company_id",
                       "company_name", "title", "position", "phone", "mobile", "website", "linked_in_url",
                       "work_country", "home_country", "work_city", "home_city", "updated_at", "created_at",
-                      "won_deals_total", "custom_fields")
+                      "won_deals_total", "predefined_contacts_tag_ids", "custom_fields")
 # Every custom_label_N this file references (a test keeps this in sync).
 PEOPLE_SLIM_CUSTOM_FIELDS = frozenset(f"custom_label_{n}" for n in (
     1958, 3052210, 3064297, 3064330, 3064339, 3064360, 3064369, 3064645, 3065488, 3070843, 3320818, 3714334, 3740611, 3759156, 3759163, 3769275,
@@ -13069,6 +13069,8 @@ def _nav_html(active_tab, viewer_name, key=None, view_as=None, show_viewer=True,
         admin_strip_html = (f'<div class="gg-admin-strip" id="gg-admin-strip"><div class="gg-admin-strip-inner">'
                             f'{admin_badge_html}<div class="gg-admin-strip-controls">'
                             f'{tenant_search_html}{view_toggle_html}{copy_link_html}'
+                            f'<a class="gg-admin-strip-link" href="?key={_esc(urllib.parse.quote(str(key)))}&amp;view=core" '
+                            f'target="_blank" rel="noopener noreferrer">Core book</a>'
                             f'<a class="gg-admin-strip-link" href="?key={_esc(urllib.parse.quote(str(key)))}&amp;view=ownership" '
                             f'target="_blank" rel="noopener noreferrer">Ownership{_ownership_badge_html(key)}</a>'
                             f'<a class="gg-admin-strip-link" href="?key={_esc(urllib.parse.quote(str(key)))}&amp;view=approvals" '
@@ -25356,6 +25358,12 @@ def _task_rebuild_slim(context=None):
     except Exception as e:
         print(f"rebuild_interest_activity (chained) failed: {e}")
         result["interest_activity"] = {"ok": False, "error": type(e).__name__}
+    # Weekday-morning reminder of core-book calls (Chad only, once a day).
+    try:
+        if _core_digest()["sent"]:
+            result["core_digest"] = True
+    except Exception as e:
+        print(f"core digest failed: {type(e).__name__}: {e}")
     return result
 
 
@@ -25374,6 +25382,785 @@ def _task_warm(context=None):
             print(f"warm {name} failed: {e}")
             loaded[name] = False
     return {"task": "warm", "loaded": loaded}
+
+
+# ── Core book (admin ?view=core) ─────────────────────────────────────────
+# Chad's private short list: the few buyers and sellers who really close,
+# with each one's next steps and a call schedule (Dec 28 2026).
+# WHO is on it lives in two Pipeline person tags ("Core buyer", "Core
+# seller"), so it can be marked here or in Pipeline. Everything else (calls,
+# notes, next step, carry, dismissed suggestions) is Dynamo only.
+# Never tenant-facing, never emails a client.
+CORE_TAGS = {"buyer": 4614811, "seller": 4614812}
+CORE_TAGS_KEY = "predefined_contacts_tag_ids"
+CORE_PARTITION = "__core_book__"
+CORE_MARK_BRIDGE_SECONDS = 3 * 3600       # a mark made here wins until the hourly export has it
+CORE_CARRY_STATES = ("", "To raise", "Discussing", "Agreed", "No")
+CORE_CALL_STATES = ("to_invite", "invited", "confirmed")
+CORE_FIRST_CALL_DATE = "2027-01-12"
+CORE_CALL_TIMES = ("10:00", "10:30", "11:00")   # New York
+CORE_CALL_WEEKDAYS = (1, 2, 3)            # Tue, Wed, Thu
+CORE_CALL_EVERY_DAYS = 28
+CORE_SUGGEST_YEARS = 3
+CORE_SUGGEST_CLOSED_USD = 500_000
+CORE_SUGGEST_LIVE_USD = 1_000_000
+CORE_SUGGEST_LIMIT = 40
+CORE_QUIET_DAYS = 7
+CORE_STAGE_INVOICED = 2456153
+CORE_STEPS_SHOWN = 5
+
+
+def _core_usd(v):
+    v = float(v or 0)
+    return f"${v / 1e6:.1f}M".replace(".0M", "M") if v >= 1e6 else f"${v / 1e3:.0f}K"
+
+
+def _core_today():
+    return datetime.now(timezone.utc).date()
+
+
+def _core_items():
+    """{person_id: Dynamo item}. Raises when the table can't be read (the
+    page then says so instead of showing everyone as never called)."""
+    out = {}
+    kwargs = {"KeyConditionExpression": Key("tenant").eq(CORE_PARTITION) & Key("sk").begins_with("person#")}
+    table = _dynamo_table()
+    while True:
+        resp = table.query(**kwargs)
+        for item in resp.get("Items", []):
+            sk = str(item.get("sk", ""))
+            if sk.startswith("person#"):
+                out[sk.split("#", 1)[1]] = item
+        if not resp.get("LastEvaluatedKey"):
+            return out
+        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+
+
+def _core_tag_ids(rec):
+    out = set()
+    for t in (rec or {}).get(CORE_TAGS_KEY) or []:
+        try:
+            out.add(int(t.get("id") if isinstance(t, dict) else t))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _core_sides(rec, item):
+    """{"buyer", "seller"} that apply: the Pipeline tags, except that a mark
+    made on this page wins until the hourly export has caught up."""
+    at = _parse_dt((item or {}).get("marked_at"))
+    if at and (datetime.now(timezone.utc) - at).total_seconds() < CORE_MARK_BRIDGE_SECONDS:
+        return {s for s in CORE_TAGS if (item.get("marks") or {}).get(s)}
+    tags = _core_tag_ids(rec)
+    return {s for s, t in CORE_TAGS.items() if t in tags}
+
+
+@_request_memo("core_context", lambda: ())
+def _core_context():
+    """Deals and people indexed once per request."""
+    by_id = _people_data()["by_id"]
+    firm = {}
+    for rec in _people_list():
+        k = _person_firm_key(rec)
+        if k is not None and rec.get("id") is not None:
+            firm.setdefault(k, set()).add(int(rec["id"]))
+    by_person, live_sells, live_buys = {}, {}, {}
+    for d in get_deals_list():
+        pids = set(_deal_linked_person_ids(d))
+        primary = _deal_primary_contact_id(d)
+        if primary is not None:
+            pids.add(int(primary))
+        for p in pids:
+            by_person.setdefault(p, []).append(d)
+        sid = _deal_stage_id(d)
+        if sid in LIVE_SELL_STAGE_IDS and sid != HOLD_STAGE_ID and not d.get("is_archived"):
+            tags = _deal_cf_option_ids(d, DEAL_SIDE_FIELD)
+            co = _deal_company_name(d).strip().lower()
+            if DEAL_SIDE_SELL_ID in tags:
+                live_sells.setdefault(co, []).append(d)
+            elif DEAL_SIDE_BUY_ID in tags:
+                live_buys.setdefault(co, []).append(d)
+    return {"by_id": by_id, "firm": firm, "by_person": by_person, "sells": live_sells, "buys": live_buys}
+
+
+def _core_firm_ids(pid, ctx):
+    k = _person_firm_key(ctx["by_id"].get(str(pid)))
+    return {int(pid)} | (ctx["firm"].get(k) or set() if k is not None else set())
+
+
+def _core_deals(pid, ctx):
+    """Every deal the person or a colleague is on, once each."""
+    seen = {}
+    for p in _core_firm_ids(pid, ctx):
+        for d in ctx["by_person"].get(p, ()):
+            seen[str(d.get("id"))] = d
+    return list(seen.values())
+
+
+def _core_history(deals):
+    won = [d for d in deals if _deal_stage_id(d) in WON_STAGE_IDS]
+    sizes = [s for s, _ in (_standing_deal_size(d) for d in won) if s]
+    dates = [dt for dt in (_deal_closed_dt(d) for d in won) if dt]
+    return {"trades": len(won), "volume": sum(sizes), "last": max(dates) if dates else None}
+
+
+def _core_quiet_days(deal):
+    dt = _parse_pipeline_ts(deal.get("updated_at"))
+    return max(0, (datetime.now(timezone.utc) - dt).days) if dt else None
+
+
+def _core_step(rank, text, deal=None, warn=False):
+    return {"rank": rank, "text": text, "warn": warn,
+            "href": PIPELINE_DEAL_URL.format(deal.get("id")) if deal is not None else ""}
+
+
+def _core_intro_step(deal, who, by_id, needs_agreement=False):
+    """The next step on one buyer-seller deal, or None when it isn't one yet."""
+    co = _deal_company_name(deal) or _deal_title(deal)
+    if who:
+        co = f"{co} ({who})"
+    sid = _deal_stage_id(deal)
+    if sid == CORE_STAGE_INVOICED:
+        return _core_step(0, f"{co}: invoiced, collect payment", deal, True)
+    if deal.get("is_archived") or sid not in LIVE_SELL_STAGE_IDS or sid == HOLD_STAGE_ID:
+        return None
+    raw = _deal_intro_status_id(deal)
+    if raw is None and sid not in MATCHED_OR_LATER_STAGE_IDS:
+        return None
+    st = _resolve_intro_status(deal, None)
+    if st["id"] in (INTRO_STATUS_PASSED_ID, INTRO_STATUS_WITHDRAWN_ID, INTRO_STATUS_CLOSED_ID):
+        return None
+    if st["name"] == "Matched":
+        if needs_agreement:
+            return _core_step(1, f"{co}: matched, needs an agent agreement before the intro", deal, True)
+        return _core_step(1, f"{co}: matched, make the introduction", deal, True)
+    if st["name"] == "Wired":
+        return _core_step(0, f"{co}: wired, close and invoice", deal, True)
+    if st["name"] == "Stalled":
+        return _core_step(2, f"{co}: stalled, find out why", deal, True)
+    days = _core_quiet_days(deal)
+    quiet = days is not None and days >= CORE_QUIET_DAYS
+    return _core_step(2 if quiet else 4, f"{co}: {st['name'].lower() if st['name'] == 'Introduced' else st['name']}"
+                      + (f", nothing new for {days} days" if quiet else ""), deal, quiet)
+
+
+def _core_next_steps(pid, side, ctx, deals=None):
+    """What to do next for one person, most urgent first. Built only from
+    Pipeline; the manual step is shown separately."""
+    by_id = ctx["by_id"]
+    rec = by_id.get(str(pid)) or {}
+    cf = rec.get("custom_fields") or {}
+    firm = _core_firm_ids(pid, ctx)
+    deals = _core_deals(pid, ctx) if deals is None else deals
+    steps, seen_co = [], set()
+    n_live = 0
+
+    def _primary(d):
+        p = _deal_primary_contact_id(d)
+        return int(p) if p is not None else None
+
+    if side == "buyer":
+        orders = []
+        for d in deals:
+            if DEAL_SIDE_BUY_ID not in _deal_cf_option_ids(d, DEAL_SIDE_FIELD) or _primary(d) not in firm:
+                continue
+            step = _core_intro_step(d, "", by_id)
+            if step:
+                n_live += 1
+                steps.append(step)
+                seen_co.add(_deal_company_name(d).strip().lower())
+            elif _deal_stage_id(d) in LIVE_SELL_STAGE_IDS and _deal_stage_id(d) != HOLD_STAGE_ID and not d.get("is_archived"):
+                orders.append(d)
+        for d in orders:
+            n_live += 1
+            co = _deal_company_name(d).strip().lower()
+            if co in seen_co:
+                continue
+            seen_co.add(co)
+            supply = [s for s in ctx["sells"].get(co, ()) if not (sell_deal_owner_person_ids(s) & firm)]
+            name = _deal_company_name(d) or _deal_title(d)
+            if supply:
+                steps.append(_core_step(3, f"{name}: wants to buy, {len(supply)} live seller{'' if len(supply) == 1 else 's'} to show", d))
+            else:
+                steps.append(_core_step(5, f"{name}: wants to buy, no live seller yet", d))
+        if not set(cf_list(cf, IQF_FIELD)) & IQF_OK_IDS:
+            steps.append(_core_step(6, "IQF not on file"))
+        if not n_live:
+            steps.append(_core_step(5, "No live orders. Ask what they want to own"))
+    else:
+        for d in deals:
+            tags = _deal_cf_option_ids(d, DEAL_SIDE_FIELD)
+            sid = _deal_stage_id(d)
+            if DEAL_SIDE_BUY_ID in tags and _primary(d) not in firm:
+                own = [s for s in ctx["sells"].get(_deal_company_name(d).strip().lower(), ())
+                       if sell_deal_owner_person_ids(s) & firm]
+                signed = {AGENT_AGREEMENT_SELL_SIGNED_ID, AGENT_AGREEMENT_BUY_SIGNED_ID}
+                missing = bool(own) and not any(_deal_cf_option_ids(x, AGENT_AGREEMENT_FIELD) & signed for x in own + [d])
+                buyer = _person_display_name(by_id.get(str(_primary(d)))) if _primary(d) is not None else ""
+                step = _core_intro_step(d, buyer, by_id, needs_agreement=missing)
+                if step:
+                    steps.append(step)
+            elif DEAL_SIDE_SELL_ID in tags and sell_deal_owner_person_ids(d) & firm:
+                if sid not in LIVE_SELL_STAGE_IDS or sid == HOLD_STAGE_ID or d.get("is_archived"):
+                    if sid == CORE_STAGE_INVOICED:
+                        steps.append(_core_intro_step(d, "", by_id))
+                    continue
+                n_live += 1
+                name = _deal_company_name(d) or _deal_title(d)
+                past = _deadline_gate_deal_past(d, {})
+                if past:
+                    steps.append(_core_step(2, f"{name}: deadline passed {_fmt_short_date(past) or past}", d, True))
+                    continue
+                co = name.strip().lower()
+                if co in seen_co:
+                    continue
+                seen_co.add(co)
+                want = [b for b in ctx["buys"].get(co, ()) if _primary(b) not in firm]
+                if want:
+                    steps.append(_core_step(3, f"{name}: {len(want)} live buy order{'' if len(want) == 1 else 's'} to match", d))
+                else:
+                    steps.append(_core_step(5, f"{name}: no live buyer yet", d))
+        if not set(cf_list(cf, CEF_FIELD)) & {CEF_YES_ID, CEF_NA_ID}:
+            steps.append(_core_step(6, "Client engagement form not on file"))
+        if not n_live:
+            steps.append(_core_step(5, "Nothing live. Ask what they have coming"))
+    steps.sort(key=lambda s: s["rank"])
+    return steps
+
+
+def _core_next_slot(taken, start):
+    """First free (date, time) on or after start: Tue-Thu, New York mornings."""
+    day = start
+    for _ in range(400):
+        if day.weekday() in CORE_CALL_WEEKDAYS:
+            for t in CORE_CALL_TIMES:
+                if (day.isoformat(), t) not in taken:
+                    return day.isoformat(), t
+        day += timedelta(days=1)
+    return start.isoformat(), CORE_CALL_TIMES[0]
+
+
+def _core_kyiv_time(date_iso, hhmm):
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.strptime(f"{date_iso} {hhmm}", "%Y-%m-%d %H:%M").replace(tzinfo=ZoneInfo("America/New_York"))
+        return dt.astimezone(ZoneInfo("Europe/Kyiv")).strftime("%H:%M")
+    except Exception:
+        return ""
+
+
+def _core_taken(items, marked):
+    return {(str(items[p].get("next_call")), str(items[p].get("call_time")))
+            for p in marked if (items.get(p) or {}).get("next_call")}
+
+
+def _core_ensure_calls(items, order):
+    """Give everyone on the list without a call date the next free slot, in
+    order, and save it, so dates never move when someone is added."""
+    taken = _core_taken(items, order)
+    first = max(datetime.strptime(CORE_FIRST_CALL_DATE, "%Y-%m-%d").date(), _core_today() + timedelta(days=2))
+    for pid in order:
+        item = items.get(pid) or {}
+        if item.get("next_call"):
+            continue
+        d, t = _core_next_slot(taken, first)
+        taken.add((d, t))
+        try:
+            items[pid] = _core_update(pid, {"next_call": d, "call_time": t, "call_state": "to_invite"}, audit=False)
+        except Exception as e:
+            print(f"core: could not save a call slot for {pid}: {type(e).__name__}: {e}")
+            items[pid] = {**item, "next_call": d, "call_time": t, "call_state": "to_invite"}
+
+
+def _core_update(pid, changes, audit=True):
+    """Merge changes into the person's Dynamo item (+ audit item)."""
+    table = _dynamo_table()
+    key = {"tenant": CORE_PARTITION, "sk": f"person#{pid}"}
+    old = table.get_item(Key=key).get("Item") or {}
+    now = datetime.now(timezone.utc)
+    new = {**old, **key, "person_id": str(pid), **changes, "updated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    table.put_item(Item=new)
+    if audit:
+        table.put_item(Item={"tenant": CORE_PARTITION, "sk": f"audit#core#{pid}#{int(now.timestamp() * 1000)}",
+                             "actor": "admin", "at": new["updated_at"], "new": changes,
+                             "old": {k: old.get(k) for k in changes}})
+    return new
+
+
+def _core_write_mark(pid, side, on):
+    """(ok, error). Live read of the person, then ONE Pipeline PUT of the tag
+    list with only this tag added or removed. A record that comes back without
+    a tag list is never written (that would wipe the person's other tags)."""
+    person, err = _pipeline_get_person(pid)
+    if person is None:
+        return False, err
+    if not isinstance(person.get(CORE_TAGS_KEY), list):
+        return False, "no tag list on the live record"
+    tags, tag = _core_tag_ids(person), CORE_TAGS[side]
+    if on == (tag in tags):
+        return True, None
+    new = tags | {tag} if on else tags - {tag}
+    ok, err, _, _ = _pipeline_send_json(f"/people/{pid}.json", "PUT", {"person": {CORE_TAGS_KEY: sorted(new)}})
+    return ok, err
+
+
+def _core_date(value):
+    try:
+        return datetime.strptime(str(value or "").strip(), "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return None
+
+
+def _handle_core_save(event):
+    """POST ?action=core_save {key, pid, op, ...}. Admin key only. op:
+    mark {side, on} (Pipeline first), dismiss {on}, call {date, time},
+    state {state}, log {text, date?}, step {text, date}, carry {value}."""
+    body = _parse_json_body(event)
+    admin_key = os.environ.get("ADMIN_KEY")
+    if not (admin_key and body.get("key") == admin_key):
+        return _json_response({"error": "forbidden"}, 403)
+    pid = str(body.get("pid") or "").strip()
+    op = body.get("op")
+    if not pid.isdigit():
+        return _json_response({"error": "pid is required"}, 400)
+    if pid not in _people_data()["by_id"]:
+        return _json_response({"error": "This person isn't in the people list yet (it refreshes hourly)."}, 404)
+    bad = lambda msg: _json_response({"error": msg}, 400)  # noqa: E731
+    try:
+        items = _core_items()
+        item = items.get(pid) or {}
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if op == "mark":
+            side, on = body.get("side"), body.get("on")
+            if side not in ("buyer", "seller") or not isinstance(on, bool):
+                return bad("side and on are required")
+            ok, err = _core_write_mark(pid, side, on)
+            if not ok:
+                print(f"core: Pipeline mark failed for {pid}: {err}")
+                return _json_response({"error": "Pipeline didn't accept the change. Nothing was saved."}, 502)
+            marks = {s: True for s in _core_sides(_people_data()["by_id"][pid], item)}
+            marks[side] = on
+            changes = {"marks": marks, "marked_at": now_iso, "dismissed": False}
+        elif op == "dismiss":
+            if not isinstance(body.get("on"), bool):
+                return bad("on is required")
+            changes = {"dismissed": body["on"]}
+        elif op == "call":
+            d, t = _core_date(body.get("date")), str(body.get("time") or "").strip()
+            if not d or not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", t):
+                return bad("Pick a date and a time.")
+            changes = {"next_call": d, "call_time": t}
+            if (d, t) != (item.get("next_call"), item.get("call_time")):
+                changes["call_state"] = "to_invite"
+        elif op == "state":
+            if body.get("state") not in CORE_CALL_STATES:
+                return bad("unknown state")
+            changes = {"call_state": body["state"]}
+        elif op == "log":
+            text = str(body.get("text") or "").strip()[:4000]
+            if not text:
+                return bad("Write a line about the call first.")
+            by_id = _people_data()["by_id"]
+            marked = [p for p, i in items.items() if p != pid and p in by_id and _core_sides(by_id[p], i)]
+            nxt = _core_date(body.get("date"))
+            if nxt:
+                slot = (nxt, item.get("call_time") or CORE_CALL_TIMES[0])
+            else:
+                slot = _core_next_slot(_core_taken(items, marked), _core_today() + timedelta(days=CORE_CALL_EVERY_DAYS))
+            changes = {"calls": (list(item.get("calls") or []) + [{"at": now_iso, "text": text}])[-60:],
+                       "last_call": _core_today().isoformat(), "next_call": slot[0], "call_time": slot[1],
+                       "call_state": "to_invite"}
+        elif op == "step":
+            d = body.get("date")
+            if d and not _core_date(d):
+                return bad("Pick a valid date.")
+            changes = {"step": str(body.get("text") or "").strip()[:500], "step_date": _core_date(d) or ""}
+        elif op == "carry":
+            if body.get("value") not in CORE_CARRY_STATES:
+                return bad("unknown carry state")
+            changes = {"carry": body["value"]}
+        else:
+            return bad("unknown op")
+        _core_update(pid, changes)
+    except Exception as e:
+        print(f"core save failed: {type(e).__name__}: {e}")
+        return _json_response({"error": "Could not save. Try again."}, 502)
+    return _json_response({"ok": True})
+
+
+def _core_suggestions(ctx, items, marked):
+    """People who screen in but aren't on the list: on a trade of $500K+ closed
+    in the last 3 years, or on a $1M+ deal already introduced. Intermediaries,
+    platforms and Rainmaker people never; dismissed ones never."""
+    since = datetime.now(timezone.utc) - timedelta(days=365 * CORE_SUGGEST_YEARS)
+    marked_firms = {_person_firm_key(ctx["by_id"].get(p)) for p in marked} - {None}
+    out = []
+    for pid, deals in ctx["by_person"].items():
+        p = str(pid)
+        rec = ctx["by_id"].get(p)
+        if rec is None or p in marked or (items.get(p) or {}).get("dismissed") or _person_block_reason(rec):
+            continue
+        best, volume, trades, last, live = 0, 0, 0, None, ""
+        for d in deals:
+            size = _standing_deal_size(d)[0] or 0
+            if _deal_stage_id(d) in WON_STAGE_IDS:
+                dt = _deal_closed_dt(d)
+                trades += 1
+                volume += size
+                last = max(last, dt) if last and dt else (dt or last)
+                if dt and dt >= since:
+                    best = max(best, size)
+            elif size >= CORE_SUGGEST_LIVE_USD and _deal_intro_status_id(d) is not None and _core_intro_step(d, "", ctx["by_id"]):
+                if _resolve_intro_status(d, None)["name"] != "Matched":
+                    live = _deal_company_name(d)
+        if best >= CORE_SUGGEST_CLOSED_USD or live:
+            out.append({"pid": p, "rec": rec, "volume": volume, "trades": trades, "last": last, "live": live,
+                        "colleague": _person_firm_key(rec) in marked_firms})
+    out.sort(key=lambda r: (r["colleague"], -r["volume"], r["pid"]))
+    return out[:CORE_SUGGEST_LIMIT]
+
+
+def core_search(query):
+    q = (query or "").strip().lower()
+    if len(q) < 2:
+        return []
+    out = []
+    for rec in _people_list():
+        hay = " ".join([_person_display_name(rec), rec.get("company_name") or ""] + _person_all_emails(rec)).lower()
+        if rec.get("id") is not None and q in hay:
+            out.append({"pid": str(rec["id"]), "name": _person_display_name(rec), "firm": rec.get("company_name") or ""})
+            if len(out) >= 15:
+                break
+    return out
+
+
+def _core_date_label(iso):
+    dt = _parse_dt(iso) if iso else None
+    return f"{dt.strftime('%a %b')} {dt.day}" if dt else ""
+
+
+def _core_clock(hhmm):
+    h, m = (int(x) for x in hhmm.split(":"))
+    return f"{h % 12 or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
+
+
+def _core_invite_text(rec, side, item):
+    """The invitation Chad pastes into an email. Never says it repeats."""
+    first = (rec.get("first_name") or _person_display_name(rec).split(" ")[0] or "").strip()
+    d, t = item.get("next_call"), item.get("call_time") or CORE_CALL_TIMES[0]
+    dt = _parse_dt(d) if d else None
+    when = f"{dt.strftime('%A, %B')} {dt.day} at {_core_clock(t)} New York time" if dt else "one morning next week, New York time"
+    first_call = not item.get("calls")
+    if first_call:
+        ask = ("I'd like to hear your goals for 2027 and what you'd most like to own, so I can go and find it."
+               if side == "buyer" else
+               "I'd like to hear your plans for 2027 and which allocations you expect to have, so I can line up the right buyers early.")
+    else:
+        ask = ("I'd like to go over what I've found for you and hear if anything has changed."
+               if side == "buyer" else
+               "I'd like to go over buyer demand for your deals and hear what you have coming.")
+    return (f"Hi {first},\n\nDo you have 15 minutes for a quick call, just audio? {ask}\n\n"
+            f"Would {when} work? If not, send me a time that does.\n\nBest wishes,")
+
+
+def _core_card_html(pid, side, ctx, items, standing):
+    rec = ctx["by_id"][pid]
+    item = items.get(pid) or {}
+    deals = _core_deals(pid, ctx)
+    hist = _core_history(deals)
+    today = _core_today().isoformat()
+    steps = _core_next_steps(pid, side, ctx, deals)
+    lis = []
+    if item.get("step"):
+        late = item.get("step_date") and str(item["step_date"]) <= today
+        lis.append(f'<li class="cb-mine{" cb-warn" if late else ""}">{_esc(item["step"])}'
+                   + (f' <span class="cb-dim">{_esc(_core_date_label(item["step_date"]))}</span>' if item.get("step_date") else "")
+                   + ' <button type="button" class="cb-x" data-op="step-clear" title="Done">Done</button></li>')
+    for i, s in enumerate(steps):
+        txt = _esc(s["text"])
+        if s["href"]:
+            txt = f'<a href="{_esc(s["href"])}" target="_blank" rel="noopener">{txt}</a>'
+        lis.append(f'<li class="{"cb-warn" if s["warn"] else ""}"{" hidden" if i >= CORE_STEPS_SHOWN else ""}>{txt}</li>')
+    more = len(steps) - CORE_STEPS_SHOWN
+    more_html = f'<button type="button" class="cb-link" data-op="more">Show {more} more</button>' if more > 0 else ""
+    flags = ""
+    client = ((standing or {}).get("clients") or {}).get(pid) or {}
+    if client.get("respond_repair"):
+        flags += '<span class="cb-flag">Slow to respond</span>'
+    if client.get("terms_repair"):
+        flags += '<span class="cb-flag">Changed terms</span>'
+    last_trade = f"{hist['last'].strftime('%b %Y')}" if hist["last"] else ""
+    facts = " · ".join(x for x in (
+        f"{hist['trades']} trade{'' if hist['trades'] == 1 else 's'}" if hist["trades"] else "No closed trades yet",
+        _core_usd(hist["volume"]) if hist["volume"] else "",
+        f"last {last_trade}" if last_trade else "") if x)
+    state = item.get("call_state") or "to_invite"
+    call_date, call_time = str(item.get("next_call") or ""), str(item.get("call_time") or CORE_CALL_TIMES[0])
+    kyiv = _core_kyiv_time(call_date, call_time) if call_date else ""
+    state_label = {"to_invite": "Not invited yet", "invited": "Invited", "confirmed": "Confirmed"}.get(state, "")
+    calls = list(item.get("calls") or [])
+    notes = "".join(f'<p><span class="cb-dim">{_esc(_core_date_label(str(n.get("at"))))}</span> {_esc(n.get("text"))}</p>'
+                    for n in reversed(calls))
+    notes_html = (f'<details class="cb-notes"><summary>Call notes ({len(calls)})</summary>{notes}</details>' if calls else "")
+    carry = ""
+    if side == "seller":
+        cur = item.get("carry") or ""
+        opts = "".join(f'<option value="{_esc(v)}"{" selected" if v == cur else ""}>{_esc(v or "Not discussed")}</option>'
+                       for v in CORE_CARRY_STATES)
+        carry = f'<label class="cb-carry">Carry <select data-op="carry">{opts}</select></label>'
+    emails = _person_all_emails(rec)
+    phone = str(rec.get("mobile") or rec.get("phone") or "").strip()
+    contact = " · ".join([_esc(emails[0])] * bool(emails)
+                         + [f'<a href="tel:{_esc(re.sub(r"[^0-9+]", "", phone))}">{_esc(phone)}</a>'] * bool(phone))
+    due = "cb-due" if call_date and call_date <= today else ""
+    return f"""<article class="cb-card" data-pid="{_esc(pid)}" data-side="{side}" data-invite="{_esc(_core_invite_text(rec, side, item))}">
+  <header><div><a class="cb-name" href="{_esc(PIPELINE_PERSON_URL.format(pid))}" target="_blank" rel="noopener">{_esc(_person_display_name(rec) or 'Person ' + pid)}</a>
+    <span class="cb-firm">{_esc(rec.get('company_name') or '')}</span>{flags}
+    <div class="cb-dim">{_esc(facts)}</div><div class="cb-dim">{contact}</div></div>
+    <div class="cb-side">{carry}<button type="button" class="cb-link" data-op="remove">Remove</button></div></header>
+  <div class="cb-cols">
+    <section><h3>Next steps</h3><ul>{''.join(lis)}</ul>{more_html}
+      <form class="cb-step"><input name="text" placeholder="Add your own next step" maxlength="500"><input name="date" type="date" aria-label="Due"><button>Add</button></form></section>
+    <section class="{due}"><h3>Call</h3>
+      <p class="cb-when"><strong>{_esc(_core_date_label(call_date) or 'No date')}</strong>{_esc(', ' + _core_clock(call_time) + ' New York' if call_date else '')}{_esc(f' ({kyiv} Kyiv)' if kyiv else '')}
+        <span class="cb-state cb-{_esc(state)}">{_esc(state_label)}</span></p>
+      <p class="cb-btns"><button type="button" data-op="invite">Copy invitation</button>
+        <button type="button" data-op="confirm"{' hidden' if state == 'confirmed' else ''}>Mark confirmed</button>
+        <button type="button" class="cb-link" data-op="toggle-date">Change date</button></p>
+      <form class="cb-date" hidden><input name="date" type="date" value="{_esc(call_date)}"><input name="time" type="time" value="{_esc(call_time)}"><button>Save</button> <span class="cb-dim">New York time</span></form>
+      <form class="cb-log"><textarea name="text" rows="2" maxlength="4000" placeholder="{'What did they say? Goals for 2027, what they want to own, size' if side == 'buyer' else 'What did they say? Coming allocations, fees, carry'}"></textarea><button>Log call</button></form>
+      {notes_html}</section>
+  </div><p class="cb-msg" role="status"></p></article>"""
+
+
+CORE_STYLE = """<style>
+  :root { --ink:#16181d; --dim:#5b6472; --line:#dcdfe4; --bg:#f3f4f2; --card:#fff; --go:#1f5f4a; --warn:#a63a14; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; }
+  .cb-wrap { max-width:1120px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:26px; margin:0; letter-spacing:-.01em; } h2 { font-size:19px; margin:34px 0 10px; } h3 { font-size:14px; margin:0 0 6px; }
+  .cb-dim { color:var(--dim); font-size:13px; } a { color:inherit; }
+  .cb-top { display:flex; gap:16px; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; }
+  .cb-find { position:relative; width:320px; max-width:100%; } .cb-find input { width:100%; }
+  .cb-hits { position:absolute; z-index:5; left:0; right:0; background:var(--card); border:1px solid var(--line); border-radius:8px; margin-top:4px; max-height:340px; overflow:auto; box-shadow:0 8px 24px rgba(0,0,0,.12); }
+  .cb-hits div { padding:8px 10px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; justify-content:space-between; }
+  .cb-week { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 18px; margin-top:20px; }
+  .cb-week ul { margin:4px 0 0; padding-left:18px; }
+  .cb-card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin:0 0 12px; }
+  .cb-card header { display:flex; justify-content:space-between; gap:12px; margin-bottom:12px; }
+  .cb-name { font-weight:700; font-size:17px; text-decoration:none; } .cb-name:hover { text-decoration:underline; }
+  .cb-firm { color:var(--dim); margin-left:6px; } .cb-side { text-align:right; white-space:nowrap; font-size:13px; }
+  .cb-carry { display:block; margin-bottom:4px; }
+  .cb-cols { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:24px; }
+  .cb-card ul { list-style:none; margin:0; padding:0; } .cb-card li { padding:4px 0; }
+  .cb-card li a { text-decoration:none; } .cb-card li a:hover { text-decoration:underline; }
+  .cb-warn { color:var(--warn); font-weight:600; } .cb-mine { font-weight:600; }
+  .cb-flag { background:#fbeae3; color:var(--warn); font-size:12px; font-weight:600; border-radius:4px; padding:2px 7px; margin-left:8px; }
+  .cb-when { margin:0 0 8px; } .cb-due .cb-when strong { color:var(--warn); }
+  .cb-state { font-size:12px; font-weight:600; margin-left:6px; color:var(--dim); } .cb-confirmed { color:var(--go); }
+  .cb-btns { margin:0 0 8px; } form { display:flex; gap:6px; margin-top:8px; align-items:flex-start; flex-wrap:wrap; } form[hidden] { display:none; }
+  input,textarea,select,button { font:inherit; font-size:14px; } input,textarea,select { border:1px solid #c3c8cf; border-radius:6px; padding:6px 8px; background:#fff; color:var(--ink); }
+  .cb-step input[name=text], .cb-log textarea { flex:1 1 160px; min-width:0; }
+  button { border:1px solid #c3c8cf; background:#fff; border-radius:6px; padding:6px 11px; cursor:pointer; color:var(--ink); }
+  button:hover { border-color:var(--ink); } button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,a:focus-visible { outline:2px solid var(--go); outline-offset:1px; }
+  .cb-link,.cb-x { border:0; background:none; padding:2px 0; text-decoration:underline; color:var(--dim); font-size:13px; }
+  .cb-notes { margin-top:10px; font-size:14px; } .cb-notes p { margin:6px 0; white-space:pre-wrap; }
+  .cb-msg { margin:6px 0 0; font-size:13px; color:var(--warn); min-height:0; }
+  .cb-sug { width:100%; border-collapse:collapse; background:var(--card); font-size:14px; } .cb-sug td,.cb-sug th { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); }
+  .cb-scroll { overflow-x:auto; border:1px solid var(--line); border-radius:10px; } .cb-sug .cb-act { white-space:nowrap; text-align:right; }
+  .cb-empty { color:var(--dim); } .cb-error { color:var(--warn); font-weight:600; }
+  @media (max-width:760px) { .cb-cols { grid-template-columns:1fr; } .cb-card header { flex-direction:column; } .cb-side { text-align:left; } }
+</style>"""
+
+CORE_SCRIPT = """<script>
+(function () {
+  var KEY = document.body.getAttribute('data-key');
+  function save(data, msg) {
+    data.key = KEY;
+    return fetch('?action=core_save', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)})
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) { throw new Error(j.error || 'Could not save.'); } return j; }); })
+      .catch(function (e) { if (msg) { msg.textContent = e.message; } throw e; });
+  }
+  function reload() { try { sessionStorage.setItem('cbY', String(window.scrollY)); } catch (e) {} location.reload(); }
+  try { var y = sessionStorage.getItem('cbY'); if (y) { sessionStorage.removeItem('cbY'); window.scrollTo(0, +y); } } catch (e) {}
+  function done(p) { p.then(reload, function () {}); }
+  document.addEventListener('click', function (ev) {
+    var b = ev.target.closest('button[data-op], button[data-mark], button[data-dismiss]');
+    if (!b) { return; }
+    var mark = b.getAttribute('data-mark');
+    if (mark) { b.disabled = true; save({pid: b.getAttribute('data-pid'), op: 'mark', side: mark, on: true}, document.getElementById('cb-topmsg')).then(reload, function () { b.disabled = false; }); return; }
+    if (b.hasAttribute('data-dismiss')) { save({pid: b.getAttribute('data-pid'), op: 'dismiss', on: true}, document.getElementById('cb-topmsg')).then(function () { b.closest('tr').remove(); }, function () {}); return; }
+    var card = b.closest('.cb-card'), pid = card.getAttribute('data-pid'), msg = card.querySelector('.cb-msg'), op = b.getAttribute('data-op');
+    if (op === 'more') { card.querySelectorAll('li[hidden]').forEach(function (l) { l.hidden = false; }); b.remove(); }
+    if (op === 'toggle-date') { var f = card.querySelector('.cb-date'); f.hidden = !f.hidden; }
+    if (op === 'confirm') { done(save({pid: pid, op: 'state', state: 'confirmed'}, msg)); }
+    if (op === 'step-clear') { done(save({pid: pid, op: 'step', text: '', date: ''}, msg)); }
+    if (op === 'remove') {
+      if (b.getAttribute('data-sure')) { done(save({pid: pid, op: 'mark', side: card.getAttribute('data-side'), on: false}, msg)); }
+      else { b.setAttribute('data-sure', '1'); b.textContent = 'Remove from this list?'; }
+    }
+    if (op === 'invite') {
+      var text = card.getAttribute('data-invite');
+      var ok = function () { b.textContent = 'Copied. Paste it into an email'; save({pid: pid, op: 'state', state: 'invited'}, msg).catch(function () {}); };
+      if (navigator.clipboard) { navigator.clipboard.writeText(text).then(ok, function () { window.prompt('Copy this:', text); }); } else { window.prompt('Copy this:', text); }
+    }
+  });
+  document.addEventListener('change', function (ev) {
+    if (ev.target.getAttribute('data-op') !== 'carry') { return; }
+    var card = ev.target.closest('.cb-card'), msg = card.querySelector('.cb-msg');
+    save({pid: card.getAttribute('data-pid'), op: 'carry', value: ev.target.value}, msg).then(function () { msg.textContent = 'Saved'; }, function () {});
+  });
+  document.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var f = ev.target, card = f.closest('.cb-card'); if (!card) { return; }
+    var d = {pid: card.getAttribute('data-pid')}, msg = card.querySelector('.cb-msg');
+    if (f.classList.contains('cb-step')) { if (!f.text.value.trim()) { return; } d.op = 'step'; d.text = f.text.value; d.date = f.date.value; }
+    if (f.classList.contains('cb-date')) { d.op = 'call'; d.date = f.date.value; d.time = f.time.value; }
+    if (f.classList.contains('cb-log')) { d.op = 'log'; d.text = f.text.value; }
+    done(save(d, msg));
+  });
+  var q = document.getElementById('cb-q'), hits = document.getElementById('cb-hits'), timer, seq = 0;
+  q.addEventListener('input', function () {
+    clearTimeout(timer); var v = q.value.trim(), mine = ++seq;
+    if (v.length < 2) { hits.hidden = true; return; }
+    timer = setTimeout(function () {
+      fetch('?view=core&key=' + encodeURIComponent(KEY) + '&search=' + encodeURIComponent(v)).then(function (r) { return r.json(); }).then(function (j) {
+        if (mine !== seq) { return; }
+        hits.textContent = ''; hits.hidden = false;
+        if (!j.people.length) { hits.textContent = 'No matches'; return; }
+        j.people.forEach(function (p) {
+          var row = document.createElement('div'), s = document.createElement('span'), w = document.createElement('span');
+          s.textContent = p.name + (p.firm ? ', ' + p.firm : '');
+          ['buyer', 'seller'].forEach(function (side) { var b = document.createElement('button'); b.type = 'button'; b.textContent = '+ ' + side; b.setAttribute('data-mark', side); b.setAttribute('data-pid', p.pid); w.appendChild(b); });
+          row.appendChild(s); row.appendChild(w); hits.appendChild(row);
+        });
+      }).catch(function () {});
+    }, 250);
+  });
+})();
+</script>"""
+
+
+def _core_marked(ctx, items):
+    """({"buyer": [pid], "seller": [pid]}, every pid), biggest history first."""
+    ids = set(items)
+    for rec in _people_list():
+        if rec.get(CORE_TAGS_KEY) and _core_tag_ids(rec) & set(CORE_TAGS.values()):
+            ids.add(str(rec.get("id")))
+    vol, lists = {}, {"buyer": [], "seller": []}
+    for p in ids:
+        rec = ctx["by_id"].get(p)
+        if rec is None:
+            continue
+        for s in _core_sides(rec, items.get(p)):
+            lists[s].append(p)
+            if p not in vol:
+                vol[p] = _core_history(_core_deals(p, ctx))["volume"]
+    for s in lists:
+        lists[s].sort(key=lambda p: (-vol[p], p))
+    everyone = []
+    for p in lists["buyer"] + lists["seller"]:
+        if p not in everyone:
+            everyone.append(p)
+    return lists, everyone
+
+
+def _core_agenda(ctx, items, everyone, days):
+    """[(date, pid, kind, text)] due within `days`, soonest first."""
+    end = (_core_today() + timedelta(days=days)).isoformat()
+    out = []
+    for p in everyone:
+        i = items.get(p) or {}
+        name = _person_display_name(ctx["by_id"].get(p))
+        if i.get("next_call") and str(i["next_call"]) <= end:
+            st = {"confirmed": "confirmed", "invited": "invited, no answer yet"}.get(i.get("call_state"), "not invited yet")
+            out.append((str(i["next_call"]), p, "call", f"Call {name}, {_core_clock(str(i.get('call_time') or CORE_CALL_TIMES[0]))} New York ({st})"))
+        if i.get("step") and i.get("step_date") and str(i["step_date"]) <= end:
+            out.append((str(i["step_date"]), p, "step", f"{name}: {i['step']}"))
+    return sorted(out)
+
+
+def render_core_page(key):
+    ctx = _core_context()
+    try:
+        items, error = _core_items(), ""
+    except Exception as e:
+        print(f"core: Dynamo read failed: {type(e).__name__}: {e}")
+        items, error = {}, "Call dates and notes couldn't be loaded. Reload before changing anything."
+    lists, everyone = _core_marked(ctx, items)
+    if not error:
+        _core_ensure_calls(items, everyone)
+    standing = _load_client_standing()
+    agenda = _core_agenda(ctx, items, everyone, 7)
+    week = "".join(f'<li><strong>{_esc(_core_date_label(d))}</strong> {_esc(t)}</li>' for d, _, _, t in agenda)
+    if not week:
+        upcoming = sorted(str((items.get(p) or {}).get("next_call") or "") for p in everyone if (items.get(p) or {}).get("next_call"))
+        week = f'<li>Nothing due. {"Next call " + _esc(_core_date_label(upcoming[0])) + "." if upcoming else ""}</li>'
+    sections = ""
+    for side, title in (("buyer", "Buyers"), ("seller", "Sellers")):
+        cards = "".join(_core_card_html(p, side, ctx, items, standing) for p in lists[side])
+        sections += (f'<h2>{title} ({len(lists[side])})</h2>'
+                     + (cards or f'<p class="cb-empty">No {title.lower()} yet. Add one from the search box or the suggestions below.</p>'))
+    rows = ""
+    for r in _core_suggestions(ctx, items, set(everyone)):
+        facts = f"{r['trades']} trade{'' if r['trades'] == 1 else 's'}, {_core_usd(r['volume'])}" if r["trades"] else "None closed"
+        why = f"Live: {r['live']}" if r["live"] else (f"Last closed {r['last'].strftime('%b %Y')}" if r["last"] else "")
+        rows += (f'<tr><td><a href="{_esc(PIPELINE_PERSON_URL.format(r["pid"]))}" target="_blank" rel="noopener">{_esc(_person_display_name(r["rec"]))}</a></td>'
+                 f'<td>{_esc(r["rec"].get("company_name") or "")}{" <span class=cb-dim>(colleague on the list)</span>" if r["colleague"] else ""}</td><td>{_esc(facts)}</td><td>{_esc(why)}</td>'
+                 f'<td class="cb-act"><button type="button" data-mark="buyer" data-pid="{r["pid"]}">+ buyer</button> '
+                 f'<button type="button" data-mark="seller" data-pid="{r["pid"]}">+ seller</button> '
+                 f'<button type="button" class="cb-link" data-dismiss data-pid="{r["pid"]}">Not core</button></td></tr>')
+    suggest = (f'<div class="cb-scroll"><table class="cb-sug"><thead><tr><th>Name</th><th>Firm</th><th>Closed with you</th><th>Latest</th><th></th></tr></thead><tbody>{rows}</tbody></table></div>'
+               if rows else '<p class="cb-empty">No one else meets the screen.</p>')
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Core book</title>{CORE_STYLE}</head>
+<body data-key="{_esc(key)}"><div class="cb-wrap">
+  <div class="cb-top"><div><h1>Core book</h1><div class="cb-dim">Private. Next steps come from Pipeline and refresh hourly.</div></div>
+    <div class="cb-find"><input id="cb-q" type="search" placeholder="Add someone by name, firm or email" aria-label="Add someone" autocomplete="off"><div class="cb-hits" id="cb-hits" hidden></div></div></div>
+  <p class="cb-error" id="cb-topmsg" role="status">{_esc(error)}</p>
+  <div class="cb-week"><h3>Next 7 days</h3><ul>{week}</ul></div>
+  {sections}
+  <h2>Suggested</h2><p class="cb-dim">Closed $500K or more with you in the last three years, or introduced now on $1M or more. Brokers and platforms are left out.</p>
+  {suggest}
+</div>{CORE_SCRIPT}</body></html>"""
+
+
+def _core_digest(now=None):
+    """Chained after rebuild_slim: one email to Chad on weekday mornings (Kyiv)
+    when a call or a dated step is due today or overdue; Mondays also list the
+    week. At most one a day (conditional Dynamo record). Chad only."""
+    now = now or datetime.now(timezone.utc)
+    if now.weekday() > 4 or not 5 <= now.hour < 10:
+        return {"sent": False}
+    table = _dynamo_table()
+    key = {"tenant": CORE_PARTITION, "sk": f"digest#{now.date().isoformat()}"}
+    if table.get_item(Key=key).get("Item"):
+        return {"sent": False}
+    ctx, items = _core_context(), _core_items()
+    _, everyone = _core_marked(ctx, items)
+    agenda = _core_agenda(ctx, items, everyone, 7)
+    today = now.date().isoformat()
+    due = [a for a in agenda if a[0] <= today]
+    later = [a for a in agenda if a[0] > today] if now.weekday() == 0 else []
+    if not due and not later:
+        return {"sent": False}
+    try:
+        table.put_item(Item={**key, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}, ConditionExpression="attribute_not_exists(sk)")
+    except Exception as e:
+        if "ConditionalCheckFailed" in f"{type(e).__name__}: {e}":
+            return {"sent": False}
+        raise
+    lines = [f"  {_core_date_label(d)}: {t}" for d, _, _, t in due]
+    if later:
+        lines += (["", "Later this week:"] if due else ["This week:"]) + [f"  {_core_date_label(d)}: {t}" for d, _, _, t in later]
+    n = sum(1 for a in due if a[2] == "call")
+    subject = f"Core book: {n} call{'' if n == 1 else 's'} due" if n else ("Core book: next steps due" if due else "Core book: calls this week")
+    boto3.client("ses", region_name="us-east-1").send_email(
+        Source=DEAL_STAGE_EMAIL_FROM, Destination={"ToAddresses": [DEAL_STAGE_EMAIL_TO]},
+        Message={"Subject": {"Data": subject}, "Body": {"Text": {"Data": "\n".join(lines) + "\n\nOpen the Core book link in the red admin bar for details."}}})
+    return {"sent": True, "due": len(due)}
 
 
 OUT_OF_BAND_TASKS = {"rebuild_slim": _task_rebuild_slim, "warm": _task_warm,
@@ -25456,6 +26243,11 @@ def _lambda_handler_impl(event, context):
         if method != "POST":
             return _json_response({"error": "POST only"}, 405)
         return _handle_activity_run(event, context)
+
+    if query.get("action") == "core_save":
+        if method != "POST":
+            return _json_response({"error": "POST only"}, 405)
+        return _handle_core_save(event)
 
     if query.get("action") == "tenant_approval":
         if method != "POST":
@@ -25598,6 +26390,13 @@ def _lambda_handler_impl(event, context):
         if not is_admin_key:
             return _forbidden()
         return _html_response(render_ownership_page(key=query.get("key")))
+
+    if query.get("view") == "core":
+        if not is_admin_key:
+            return _forbidden()
+        if query.get("search") is not None:
+            return _json_response({"people": core_search(query.get("search"))})
+        return _html_response(render_core_page(query.get("key")))
 
     if query.get("view") == "approvals":
         if not is_admin_key:
